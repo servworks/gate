@@ -36,6 +36,7 @@ async fn spawn_golden_server(dir: &Path) -> (SocketAddr, AppState) {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
+                default_alg: None,
                 hs512_secret_file: Some(hs512_path),
                 mldsa65_secret_file: None,
                 mldsa65_pubkey_file: Some(pk_path),

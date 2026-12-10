@@ -1,0 +1,652 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, IsTerminal, Read, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{Client, Method, Response, StatusCode, redirect};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use url::Url;
+
+const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClientApp {
+    pub name: &'static str,
+    pub env_prefix: &'static str,
+}
+
+impl ClientApp {
+    pub const fn new(name: &'static str, env_prefix: &'static str) -> Self {
+        Self { name, env_prefix }
+    }
+
+    pub fn env_config(&self) -> String {
+        format!("{}_CONFIG", self.env_prefix)
+    }
+
+    pub fn env_url(&self) -> String {
+        format!("{}_URL", self.env_prefix)
+    }
+
+    pub fn env_token(&self) -> String {
+        format!("{}_TOKEN", self.env_prefix)
+    }
+
+    pub fn env_server(&self) -> String {
+        format!("{}_SERVER", self.env_prefix)
+    }
+
+    pub fn default_config_path(&self) -> Result<PathBuf> {
+        if let Some(env_path) = std::env::var_os(self.env_config())
+            && !env_path.is_empty()
+        {
+            return Ok(PathBuf::from(env_path));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join(format!("{}/config.toml", self.name)));
+        }
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+        Ok(PathBuf::from(home).join(format!(".config/{}/config.toml", self.name)))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default)]
+    pub default_server: Option<String>,
+    #[serde(default)]
+    pub servers: BTreeMap<String, ServerProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerProfile {
+    pub url: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub insecure_http: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl ServerProfile {
+    pub fn new(url: Url, token: Option<String>, insecure_http: bool) -> Result<Self> {
+        validate_server_url(&url, insecure_http)?;
+        Ok(Self {
+            url,
+            token,
+            token_file: None,
+            insecure_http,
+        })
+    }
+
+    pub fn resolved_token(&self) -> Result<Option<String>> {
+        if let Some(ref tok) = self.token {
+            let t = tok.trim();
+            if !t.is_empty() {
+                return Ok(Some(t.to_owned()));
+            }
+        }
+        if let Some(ref path) = self.token_file {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("reading token_file {}", path.display()))?;
+            let t = raw.trim();
+            if !t.is_empty() {
+                return Ok(Some(t.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn validate_server_url(url: &Url, insecure_http: bool) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if insecure_http || is_loopback_host(url.host_str()) {
+                Ok(())
+            } else {
+                bail!(
+                    "refusing plain http:// URL {} for non-loopback host (pass --insecure-http to override)",
+                    url
+                )
+            }
+        }
+        other => bail!("unsupported URL scheme {other:?} (expected https:// or http://)"),
+    }
+}
+
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+fn resolve_save_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)
+                    .with_context(|| format!("reading symlink {}", current.display()))?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "too many levels of symbolic links resolving {}",
+        path.display()
+    )
+}
+
+impl ClientConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading client config {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("parsing client config {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let target = resolve_save_target(path)?;
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("creating config dir {}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating config dir {}", parent.display()))?;
+        }
+
+        let canonical_parent = fs::canonicalize(parent)
+            .with_context(|| format!("canonicalizing parent dir {}", parent.display()))?;
+        let final_target = match target.file_name() {
+            Some(name) => canonical_parent.join(name),
+            None => target,
+        };
+
+        let body = toml::to_string_pretty(self).context("serializing client config")?;
+        let mut tmp = NamedTempFile::new_in(&canonical_parent)
+            .with_context(|| format!("creating temp config in {}", canonical_parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.write_all(body.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&final_target)
+            .map_err(|e| anyhow!("persisting config {}: {}", final_target.display(), e.error))?;
+        Ok(())
+    }
+
+    pub fn selected(&self, app: ClientApp, override_server: Option<&str>) -> Result<ServerProfile> {
+        let env_url = std::env::var(app.env_url())
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let env_token = std::env::var(app.env_token())
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(url_str) = env_url {
+            let url = Url::parse(&url_str)
+                .with_context(|| format!("parsing {} {url_str:?}", app.env_url()))?;
+            let insecure = is_loopback_host(url.host_str());
+            validate_server_url(&url, insecure)?;
+            return Ok(ServerProfile {
+                url,
+                token: env_token,
+                token_file: None,
+                insecure_http: insecure,
+            });
+        }
+
+        let env_server = std::env::var(app.env_server())
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let name = override_server
+            .or(env_server.as_deref())
+            .or(self.default_server.as_deref())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no server configured; run `{} login <name> <url>` or set {}",
+                    app.name,
+                    app.env_url()
+                )
+            })?;
+        let mut profile = self
+            .servers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("server profile {name:?} not found in client config"))?;
+        if let Some(tok) = env_token {
+            profile.token = Some(tok);
+        }
+        validate_server_url(&profile.url, profile.insecure_http)?;
+        Ok(profile)
+    }
+
+    pub fn set_default(&mut self, name: &str) -> Result<()> {
+        ensure!(
+            self.servers.contains_key(name),
+            "unknown server profile {name:?}"
+        );
+        self.default_server = Some(name.to_owned());
+        Ok(())
+    }
+}
+
+pub fn build_http_client(timeout: Duration) -> Result<Client> {
+    Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .context("building HTTP client")
+}
+
+#[derive(Clone)]
+pub struct ApiClient {
+    pub base_url: Url,
+    pub token: Option<String>,
+    pub http: Client,
+}
+
+impl ApiClient {
+    pub fn from_profile(profile: &ServerProfile) -> Result<Self> {
+        validate_server_url(&profile.url, profile.insecure_http)?;
+        let http = build_http_client(Duration::from_secs(60))?;
+        Ok(Self {
+            base_url: profile.url.clone(),
+            token: profile.resolved_token()?,
+            http,
+        })
+    }
+
+    pub fn endpoint(&self, path: &str) -> Result<Url> {
+        let base = self.base_url.as_str().trim_end_matches('/');
+        let rel = path.trim_start_matches('/');
+        Url::parse(&format!("{base}/{rel}")).context("building endpoint URL")
+    }
+
+    pub async fn request_json<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Value> {
+        let url = self.endpoint(path)?;
+        let mut req = self.http.request(method, url);
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await.context("sending HTTP request")?;
+        parse_json_response(resp).await
+    }
+
+    pub async fn get_json(&self, path: &str) -> Result<Value> {
+        self.request_json::<Value>(Method::GET, path, None).await
+    }
+
+    pub async fn post_json<B: Serialize + ?Sized>(&self, path: &str, body: &B) -> Result<Value> {
+        self.request_json(Method::POST, path, Some(body)).await
+    }
+
+    pub async fn put_json<B: Serialize + ?Sized>(&self, path: &str, body: &B) -> Result<Value> {
+        self.request_json(Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        let url = self.endpoint(path)?;
+        let mut req = self.http.delete(url);
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.context("sending DELETE request")?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let text = read_bounded(resp, 64 * 1024).await.unwrap_or_default();
+        bail!("server returned {status}: {text}")
+    }
+}
+
+pub async fn parse_json_response(resp: Response) -> Result<Value> {
+    let status = resp.status();
+    let text = read_bounded(resp, MAX_JSON_BODY).await?;
+    if status == StatusCode::NO_CONTENT || (status.is_success() && text.trim().is_empty()) {
+        return Ok(Value::Null);
+    }
+    if !status.is_success() {
+        bail!("server returned {status}: {text}");
+    }
+    serde_json::from_str(&text).with_context(|| format!("parsing JSON response: {text}"))
+}
+
+pub async fn read_bounded(mut resp: Response, limit: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            bail!("response body exceeded {limit} bytes");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub fn print_json(val: &Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
+}
+
+pub fn resolve_direct_token(app: ClientApp, arg: Option<&str>) -> Result<Option<String>> {
+    if let Some(raw) = arg {
+        if raw == "-" {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            let trimmed = buf.trim().to_owned();
+            if trimmed.is_empty() {
+                bail!("no token read from stdin");
+            }
+            return Ok(Some(trimmed));
+        }
+        eprintln!("warning: passing tokens on the command line may expose them in shell history");
+        return Ok(Some(raw.trim().to_owned()));
+    }
+    if let Ok(env_tok) = std::env::var(app.env_token()) {
+        let t = env_tok.trim();
+        if !t.is_empty() {
+            return Ok(Some(t.to_owned()));
+        }
+    }
+    if io::stdin().is_terminal() {
+        let entered = read_hidden_line("Token (leave empty for anonymous): ")?;
+        if !entered.is_empty() {
+            return Ok(Some(entered));
+        }
+    }
+    Ok(None)
+}
+
+pub fn read_hidden_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = io::stdin().as_raw_fd();
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        let has_tty = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;
+        if has_tty {
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &no_echo);
+            }
+        }
+        let mut line = String::new();
+        let read_res = io::stdin().read_line(&mut line);
+        if has_tty {
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &orig);
+            }
+            eprintln!();
+        }
+        read_res?;
+        Ok(line.trim().to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        Ok(line.trim().to_owned())
+    }
+}
+
+pub async fn run_web_login(base_url: &Url) -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let local_addr: SocketAddr = listener.local_addr()?;
+    let mut state_bytes = [0u8; 24];
+    rand::fill(&mut state_bytes);
+    let state = URL_SAFE_NO_PAD.encode(state_bytes);
+    let callback = format!("http://{local_addr}/callback");
+
+    let mut login_url = Url::parse(&format!(
+        "{}/api/v1/auth/cli-login",
+        base_url.as_str().trim_end_matches('/')
+    ))?;
+    login_url
+        .query_pairs_mut()
+        .append_pair("callback", &callback)
+        .append_pair("state", &state);
+
+    eprintln!("Open this URL in your browser to authenticate:\n  {login_url}");
+    let _ = Command::new("xdg-open").arg(login_url.as_str()).spawn();
+
+    let (mut stream, _) = listener.accept().await?;
+    let mut buf = vec![0u8; 4096];
+    let n = stream.read(&mut buf).await?;
+    let req_line = String::from_utf8_lossy(&buf[..n]);
+    let target = req_line
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .ok_or_else(|| anyhow!("malformed callback HTTP request"))?;
+    let parsed = Url::parse(&format!("http://127.0.0.1{target}"))?;
+    let mut code = None;
+    let mut returned_state = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "code" {
+            code = Some(v.into_owned());
+        } else if k == "state" {
+            returned_state = Some(v.into_owned());
+        }
+    }
+    let _ = stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAuthenticated. You may close this tab.\n")
+        .await;
+
+    let code = code.ok_or_else(|| anyhow!("missing code in callback"))?;
+    if returned_state.as_deref() != Some(state.as_str()) {
+        bail!("state mismatch in browser callback");
+    }
+
+    let client = build_http_client(Duration::from_secs(30))?;
+    let resp = client
+        .post(format!(
+            "{}/api/v1/auth/cli-exchange",
+            base_url.as_str().trim_end_matches('/')
+        ))
+        .json(&json!({ "code": code, "state": state }))
+        .send()
+        .await?;
+    let val: Value = parse_json_response(resp).await?;
+    val["token"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow!("missing token in cli-exchange response"))
+}
+
+pub async fn run_ssh_login(
+    base_url: &Url,
+    default_namespace: &str,
+    identity: Option<&Path>,
+) -> Result<String> {
+    let key_path = match identity {
+        Some(p) => p.to_path_buf(),
+        None => default_ssh_key_path()?,
+    };
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    let public_key = fs::read_to_string(&pub_path)
+        .with_context(|| format!("reading SSH public key {}", pub_path.display()))?
+        .trim()
+        .to_owned();
+
+    let client = build_http_client(Duration::from_secs(30))?;
+    let ch_resp = client
+        .post(format!(
+            "{}/api/v1/auth/ssh/challenge",
+            base_url.as_str().trim_end_matches('/')
+        ))
+        .json(&json!({}))
+        .send()
+        .await?;
+    let ch_val: Value = parse_json_response(ch_resp).await?;
+    let challenge_id = ch_val["challenge_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing challenge_id"))?;
+    let challenge = ch_val["challenge"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing challenge"))?;
+    let namespace = ch_val["namespace"].as_str().unwrap_or(default_namespace);
+
+    let tmp = tempfile::tempdir()?;
+    let msg_path = tmp.path().join("challenge.txt");
+    fs::write(&msg_path, challenge.as_bytes())?;
+    let status = Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-f"])
+        .arg(&key_path)
+        .args(["-n", namespace])
+        .arg(&msg_path)
+        .status()
+        .context("running ssh-keygen -Y sign")?;
+    if !status.success() {
+        bail!("ssh-keygen -Y sign failed");
+    }
+    let sig_pem = fs::read_to_string(tmp.path().join("challenge.txt.sig"))?;
+
+    let verify_resp = client
+        .post(format!(
+            "{}/api/v1/auth/ssh/verify",
+            base_url.as_str().trim_end_matches('/')
+        ))
+        .json(&json!({
+            "challenge_id": challenge_id,
+            "public_key": public_key,
+            "signature": sig_pem,
+        }))
+        .send()
+        .await?;
+    let ver_val: Value = parse_json_response(verify_resp).await?;
+    ver_val["token"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow!("missing token in ssh/verify response"))
+}
+
+pub fn default_ssh_key_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let ssh_dir = PathBuf::from(home).join(".ssh");
+    for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+        let p = ssh_dir.join(name);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    bail!("no default SSH key found in ~/.ssh; pass --identity <path>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_rejects_remote_http_unless_insecure() {
+        let remote = Url::parse("http://auth.example.com").unwrap();
+        assert!(validate_server_url(&remote, false).is_err());
+        assert!(validate_server_url(&remote, true).is_ok());
+
+        let local = Url::parse("http://127.0.0.1:8443").unwrap();
+        assert!(validate_server_url(&local, false).is_ok());
+
+        let tls = Url::parse("https://auth.example.com").unwrap();
+        assert!(validate_server_url(&tls, false).is_ok());
+    }
+
+    #[test]
+    fn config_roundtrip_atomic_0600_and_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        let link = dir.path().join("config.toml");
+        symlink(&target, &link).unwrap();
+
+        let mut cfg = ClientConfig::default();
+        cfg.servers.insert(
+            "local".into(),
+            ServerProfile::new(
+                Url::parse("http://127.0.0.1:8443").unwrap(),
+                Some("tok123".into()),
+                false,
+            )
+            .unwrap(),
+        );
+        cfg.default_server = Some("local".into());
+        cfg.save(&link).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let reloaded = ClientConfig::load(&link).unwrap();
+        assert_eq!(reloaded.default_server.as_deref(), Some("local"));
+        assert_eq!(
+            reloaded.servers["local"]
+                .resolved_token()
+                .unwrap()
+                .as_deref(),
+            Some("tok123")
+        );
+    }
+}

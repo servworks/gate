@@ -1,19 +1,17 @@
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use ipnet::IpNet;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::server::token::{
-    ServworksClaims, TokenVerifier, load_hmac_key_file, load_mldsa65_pubkey_file,
-    load_mldsa65_secret_file,
+pub use oath::config::{
+    AuthConfig, LoadedProxyAuth, ProxyAuthConfig, TlsConfig, TokenAuthConfig, parse_ip_or_cidr,
 };
+use oath::{claims::ServworksClaims, config::default_admin_group, token::TokenVerifier};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -51,15 +49,6 @@ fn default_origin() -> String {
 
 fn default_domain() -> String {
     "auth.servworks.dev".into()
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct TlsConfig {
-    #[serde(alias = "cert_file")]
-    pub cert_file: PathBuf,
-    #[serde(alias = "key_file")]
-    pub key_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,83 +104,6 @@ fn default_kanidm_threads() -> usize {
     4
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct AuthConfig {
-    #[serde(default)]
-    pub token: Option<TokenAuthConfig>,
-    #[serde(default)]
-    pub proxy: Option<ProxyAuthConfig>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct TokenAuthConfig {
-    #[serde(default, alias = "hs512_secret_file")]
-    pub hs512_secret_file: Option<PathBuf>,
-    #[serde(default, alias = "mldsa65_secret_file")]
-    pub mldsa65_secret_file: Option<PathBuf>,
-    #[serde(default, alias = "mldsa65_pubkey_file")]
-    pub mldsa65_pubkey_file: Option<PathBuf>,
-    #[serde(default, alias = "hs256_secret_file")]
-    pub hs256_secret_file: Option<PathBuf>,
-    #[serde(default)]
-    pub issuer: Option<String>,
-    #[serde(default)]
-    pub audience: Option<String>,
-    #[serde(default, alias = "require_registered_jti")]
-    pub require_registered_jti: bool,
-    #[serde(
-        default = "default_token_ttl",
-        with = "humantime_serde",
-        alias = "default_ttl"
-    )]
-    pub default_ttl: Duration,
-    #[serde(
-        default = "default_max_token_ttl",
-        with = "humantime_serde",
-        alias = "max_ttl"
-    )]
-    pub max_ttl: Duration,
-}
-
-fn default_token_ttl() -> Duration {
-    Duration::from_secs(3600)
-}
-
-fn default_max_token_ttl() -> Duration {
-    Duration::from_secs(30 * 86400)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct ProxyAuthConfig {
-    #[serde(default, alias = "trusted_proxies")]
-    pub trusted_proxies: Vec<String>,
-    #[serde(default, alias = "trusted_unix_socket")]
-    pub trusted_unix_socket: bool,
-    #[serde(default, alias = "proxy_secret_file")]
-    pub proxy_secret_file: Option<PathBuf>,
-    #[serde(default = "default_proxy_header")]
-    pub header: String,
-    #[serde(default = "default_groups_header", alias = "groups_header")]
-    pub groups_header: String,
-    #[serde(default = "default_admin_group", alias = "admin_group")]
-    pub admin_group: String,
-}
-
-fn default_proxy_header() -> String {
-    "X-Forwarded-Preferred-Username".into()
-}
-
-fn default_groups_header() -> String {
-    "X-Forwarded-Groups".into()
-}
-
-fn default_admin_group() -> String {
-    "servworks_admins".into()
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ForwardAuthConfig {
@@ -245,16 +157,6 @@ pub struct StaticPolicyConfig {
     pub claims: ServworksClaims,
 }
 
-#[derive(Debug, Clone)]
-pub struct LoadedProxyAuth {
-    pub trusted_nets: Vec<IpNet>,
-    pub trusted_unix_socket: bool,
-    pub proxy_secret: Option<Zeroizing<String>>,
-    pub header: String,
-    pub groups_header: String,
-    pub admin_group: String,
-}
-
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -279,41 +181,13 @@ impl Config {
         ensure!(!self.domain.trim().is_empty(), "domain must not be empty");
 
         if let Some(ref proxy) = self.auth.proxy {
-            let has_anchor = !proxy.trusted_proxies.is_empty()
-                || proxy.trusted_unix_socket
-                || proxy.proxy_secret_file.is_some();
-            ensure!(
-                has_anchor,
-                "[auth.proxy] requires at least one trust anchor (trusted-proxies, trusted-unix-socket = true, or proxy-secret-file)"
-            );
-            for entry in &proxy.trusted_proxies {
-                parse_ip_or_cidr(entry)?;
-            }
+            proxy.validate()?;
         }
         if let Some(ref token) = self.auth.token {
-            ensure!(
-                token.default_ttl <= token.max_ttl,
-                "[auth.token] default-ttl must be <= max-ttl"
-            );
-            ensure!(
-                token.hs512_secret_file.is_some()
-                    || token.mldsa65_secret_file.is_some()
-                    || token.mldsa65_pubkey_file.is_some()
-                    || token.hs256_secret_file.is_some(),
-                "[auth.token] requires at least one key file"
-            );
+            token.validate()?;
         }
         if let Some(ref tls) = self.tls {
-            ensure!(
-                tls.cert_file.exists(),
-                "[tls] cert-file does not exist: {}",
-                tls.cert_file.display()
-            );
-            ensure!(
-                tls.key_file.exists(),
-                "[tls] key-file does not exist: {}",
-                tls.key_file.display()
-            );
+            tls.validate()?;
         }
         if self.kanidm.enabled {
             ensure!(
@@ -325,66 +199,19 @@ impl Config {
     }
 
     pub fn load_token_verifier(&self) -> Result<Option<TokenVerifier>> {
-        let Some(ref cfg) = self.auth.token else {
-            return Ok(None);
-        };
-        let hs512 = cfg
-            .hs512_secret_file
-            .as_deref()
-            .map(|p| load_hmac_key_file(p, 64))
-            .transpose()?;
-        let mldsa65_sk = cfg
-            .mldsa65_secret_file
-            .as_deref()
-            .map(load_mldsa65_secret_file)
-            .transpose()?;
-        let mldsa65_pk = cfg
-            .mldsa65_pubkey_file
-            .as_deref()
-            .map(load_mldsa65_pubkey_file)
-            .transpose()?;
-        let hs256 = cfg
-            .hs256_secret_file
-            .as_deref()
-            .map(|p| load_hmac_key_file(p, 32))
-            .transpose()?;
-        let verifier = TokenVerifier::from_materials(
-            hs512,
-            mldsa65_sk,
-            mldsa65_pk,
-            hs256,
-            cfg.issuer.clone(),
-            cfg.audience.clone(),
-        )?;
-        Ok(Some(verifier))
+        self.auth
+            .token
+            .as_ref()
+            .map(TokenAuthConfig::load_verifier)
+            .transpose()
     }
 
     pub fn load_proxy_auth(&self) -> Result<Option<LoadedProxyAuth>> {
-        let Some(ref cfg) = self.auth.proxy else {
-            return Ok(None);
-        };
-        let mut trusted_nets = Vec::with_capacity(cfg.trusted_proxies.len());
-        for entry in &cfg.trusted_proxies {
-            trusted_nets.push(parse_ip_or_cidr(entry)?);
-        }
-        let proxy_secret = match cfg.proxy_secret_file.as_deref() {
-            Some(path) => {
-                let s = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading proxy-secret-file {}", path.display()))?;
-                let trimmed = s.trim().to_owned();
-                ensure!(!trimmed.is_empty(), "proxy-secret-file must not be empty");
-                Some(Zeroizing::new(trimmed))
-            }
-            None => None,
-        };
-        Ok(Some(LoadedProxyAuth {
-            trusted_nets,
-            trusted_unix_socket: cfg.trusted_unix_socket,
-            proxy_secret,
-            header: cfg.header.clone(),
-            groups_header: cfg.groups_header.clone(),
-            admin_group: cfg.admin_group.clone(),
-        }))
+        self.auth
+            .proxy
+            .as_ref()
+            .map(ProxyAuthConfig::load)
+            .transpose()
     }
 
     pub fn load_forward_auth_secret(&self) -> Result<Option<Zeroizing<String>>> {
@@ -400,16 +227,6 @@ impl Config {
         );
         Ok(Some(Zeroizing::new(trimmed)))
     }
-}
-
-pub fn parse_ip_or_cidr(raw: &str) -> Result<IpNet> {
-    if let Ok(net) = raw.parse::<IpNet>() {
-        return Ok(net);
-    }
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Ok(IpNet::from(ip));
-    }
-    bail!("invalid IP or CIDR {raw:?} in trusted-proxies")
 }
 
 #[cfg(test)]

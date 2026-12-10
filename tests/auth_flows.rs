@@ -72,6 +72,7 @@ async fn proxy_no_fallthrough_policies_forward_auth_web_login_and_webhook() {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
+                default_alg: None,
                 hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
                 mldsa65_pubkey_file: None,
@@ -361,6 +362,7 @@ async fn ssh_key_registration_challenge_verify_and_permission_cap() {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
+                default_alg: None,
                 hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
                 mldsa65_pubkey_file: None,

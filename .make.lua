@@ -1,26 +1,26 @@
 local make = oslo.make
 
-make.recipe { name = "build", desc = "build gate",
-  run = function() sh.cargo("build", "--all-targets") end }
+make.recipe { name = "build", desc = "build gate workspace",
+  run = function() sh.cargo("build", "--workspace", "--all-targets") end }
 make.alias("b", "build")
 
 make.recipe { name = "run", desc = "start gate serve with server.toml (copy config/server.example.toml first)",
   run = function()
     assert(oslo.run { "test", "-f", "server.toml" }.ok,
       "server.toml is missing; copy config/server.example.toml to server.toml and adjust it")
-    sh.cargo("run", "--", "serve", "-f", "server.toml")
+    sh.cargo("run", "-p", "gate", "--", "serve", "-f", "server.toml")
   end }
 make.alias("r", "run")
 
-make.recipe { name = "test", desc = "run unit and integration test suites",
-  run = function() sh.cargo("test", "--all-targets") end }
+make.recipe { name = "test", desc = "run unit and integration test suites across workspace",
+  run = function() sh.cargo("test", "--workspace", "--all-targets") end }
 make.alias("t", "test")
 
-make.recipe { name = "check", desc = "type-check the crate",
-  run = function() sh.cargo("check", "--all-targets") end }
+make.recipe { name = "check", desc = "type-check workspace crates",
+  run = function() sh.cargo("check", "--workspace", "--all-targets") end }
 
-make.recipe { name = "clippy", desc = "lint with warnings denied",
-  run = function() sh.cargo("clippy", "--all-targets", "--", "-Dwarnings") end }
+make.recipe { name = "clippy", desc = "lint workspace with warnings denied",
+  run = function() sh.cargo("clippy", "--workspace", "--all-targets", "--", "-Dwarnings") end }
 
 make.recipe { name = "fmt", desc = "format Rust sources",
   run = function() sh.cargo("fmt", "--all") end }

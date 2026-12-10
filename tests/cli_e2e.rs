@@ -72,6 +72,7 @@ async fn cli_end_to_end_login_ssh_policies_and_tokens() {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
+                default_alg: None,
                 hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
                 mldsa65_pubkey_file: None,

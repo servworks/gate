@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "oath"]
+resolver = "3"
+
 [package]
 name = "gate"
 version = "0.1.0"
@@ -17,6 +21,9 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+# Shared Servworks Auth & Security Crate (zero Kanidm, zero DB)
+oath = { path = "oath", features = ["full"] }
+
 # Embedded Kanidm IDM Engine (MPL-2.0, native rustls + axum, zero OpenSSL)
 kanidm_client = { git = "https://github.com/kanidm/kanidm.git", rev = "c17b3089fd8206ceae81ab38a5b5b17693de9ea0" }
 kanidm_proto = { git = "https://github.com/kanidm/kanidm.git", rev = "c17b3089fd8206ceae81ab38a5b5b17693de9ea0" }

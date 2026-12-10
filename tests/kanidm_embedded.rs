@@ -48,6 +48,7 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
         },
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
+                default_alg: None,
                 hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
                 mldsa65_pubkey_file: None,

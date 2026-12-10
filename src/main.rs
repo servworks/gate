@@ -8,7 +8,7 @@ use tracing_subscriber::{fmt, prelude::*};
 
 use gate::{
     client::{
-        config::{ClientConfig, default_config_path},
+        config::{ClientConfig, GATE_APP, default_config_path},
         http::ApiClient,
         idm::{self, GroupCommand, Oauth2Command, UserCommand},
         login::{self, LoginArgs},
@@ -114,13 +114,13 @@ fn load_api_client(cfg_override: Option<PathBuf>, server: Option<&str>) -> Resul
         None => default_config_path()?,
     };
     let cfg = ClientConfig::load(&path)?;
-    let profile = cfg.selected(server)?;
+    let profile = cfg.selected(GATE_APP, server)?;
     ApiClient::from_profile(&profile)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    oath::tls::install_pq_crypto_provider();
 
     let cli = Cli::parse();
 

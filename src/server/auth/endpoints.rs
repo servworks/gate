@@ -9,8 +9,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ssh_key::{HashAlg, PublicKey, SshSig};
-use url::Url;
 
 use crate::server::{
     AppState,
@@ -23,7 +21,6 @@ use crate::server::{
     token::{ServworksClaims, TokenAlg},
 };
 
-const SSH_NAMESPACE_PREFIX: &str = "servworks-login:";
 const DEFAULT_SSH_NAMESPACE: &str = "servworks-login:gate";
 
 pub fn routes() -> Router<AppState> {
@@ -65,26 +62,9 @@ async fn cli_login(
     Query(q): Query<CliLoginQuery>,
 ) -> Result<Response, ApiError> {
     let sub = identity.require_signed_in()?.to_owned();
-    let mut cb =
-        Url::parse(&q.callback).map_err(|_| ApiError::BadRequest("invalid callback URL".into()))?;
-    if cb.scheme() != "http"
-        || !matches!(cb.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
-        || cb.port().is_none()
-    {
-        return Err(ApiError::BadRequest(
-            "callback must be http://127.0.0.1:<port>/... or http://[::1]:<port>/...".into(),
-        ));
-    }
-    if !(16..=256).contains(&q.state.len())
-        || !q
-            .state
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(ApiError::BadRequest(
-            "state must be 16..=256 URL-safe ASCII characters".into(),
-        ));
-    }
+    let mut cb = oath::flows::validate_loopback_callback(&q.callback)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    oath::flows::validate_login_state(&q.state).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let scope = StoredScope {
         admin: identity.admin,
@@ -144,12 +124,10 @@ async fn add_ssh_key(
             "SSH key name must be 1..=128 characters".into(),
         ));
     }
-    let pk = PublicKey::from_openssh(req.public_key.trim())
-        .map_err(|e| ApiError::BadRequest(format!("invalid OpenSSH public key: {e}")))?;
-    let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
-    let canonical_key = pk
-        .to_openssh()
-        .map_err(|e| ApiError::BadRequest(format!("encoding public key: {e}")))?;
+    let validated = oath::flows::parse_and_validate_ssh_pubkey(&req.public_key)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let fingerprint = validated.fingerprint;
+    let canonical_key = validated.public_key;
 
     let scope = match req.claims {
         Some(requested) => {
@@ -266,12 +244,8 @@ async fn ssh_challenge(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(svc) => {
-            if !svc.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || svc.len() > 32 {
-                return Err(ApiError::BadRequest("invalid service name".into()));
-            }
-            format!("{SSH_NAMESPACE_PREFIX}{svc}")
-        }
+        Some(svc) => oath::flows::ssh_login_namespace(svc)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?,
         None => DEFAULT_SSH_NAMESPACE.to_owned(),
     };
     let (challenge_id, challenge) = state
@@ -303,14 +277,13 @@ async fn ssh_verify(
         .consume_ssh_challenge(&req.challenge_id)
         .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
 
-    let pk = PublicKey::from_openssh(req.public_key.trim())
-        .map_err(|e| ApiError::Unauthorized(format!("invalid public key: {e}")))?;
-    let sig = SshSig::from_pem(req.signature.trim())
-        .map_err(|e| ApiError::Unauthorized(format!("invalid SSH signature PEM: {e}")))?;
-    pk.verify(&pending.namespace, pending.challenge.as_bytes(), &sig)
-        .map_err(|e| ApiError::Unauthorized(format!("SSH signature verification failed: {e}")))?;
-
-    let fp = pk.fingerprint(HashAlg::Sha256).to_string();
+    let fp = oath::flows::verify_ssh_signature(
+        &req.public_key,
+        &pending.namespace,
+        &pending.challenge,
+        &req.signature,
+    )
+    .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
     let rec = ssh_keys::find_by_fingerprint(&state.db, &fp)
         .await
         .map_err(ApiError::Internal)?

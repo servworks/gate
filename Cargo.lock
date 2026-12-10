@@ -1879,6 +1879,7 @@ dependencies = [
  "kanidmd_core",
  "kanidmd_lib",
  "libc",
+ "oath",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
@@ -4023,6 +4024,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "oath"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "fips204",
+ "glob",
+ "hex",
+ "hmac 0.13.0",
+ "http",
+ "humantime-serde",
+ "ipnet",
+ "libc",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ssh-key",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.8.23",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

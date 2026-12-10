@@ -6,7 +6,7 @@ use std::{net::SocketAddr, sync::atomic::Ordering};
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{HeaderMap, header::AUTHORIZATION, request::Parts},
+    http::{HeaderMap, request::Parts},
 };
 
 use crate::server::{
@@ -82,21 +82,8 @@ impl Identity {
 }
 
 pub fn parse_bearer_header(headers: &HeaderMap) -> Option<Result<&str, &'static str>> {
-    let raw = headers.get(AUTHORIZATION)?;
-    let Ok(text) = raw.to_str() else {
-        return Some(Err("non-ASCII Authorization header"));
-    };
-    let Some((scheme, rest)) = text.split_once(' ') else {
-        return Some(Err("malformed Authorization header"));
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return Some(Err("unsupported Authorization scheme"));
-    }
-    let token = rest.trim();
-    if token.is_empty() {
-        return Some(Err("empty Bearer token"));
-    }
-    Some(Ok(token))
+    oath::proxy::parse_bearer_header(headers)
+        .map(|r| r.map_err(|()| "malformed or unsupported Authorization header"))
 }
 
 pub async fn authenticate_bearer(state: &AppState, token: &str) -> Result<Identity, ApiError> {
@@ -223,13 +210,29 @@ impl FromRequestParts<AppState> for Identity {
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|c| c.0.ip());
-            if let Some(pid) = proxy::authenticate_proxy(proxy_cfg, &parts.headers, peer_ip, false)
-            {
-                let id =
-                    identity_from_groups(state, pid.sub, pid.groups, pid.admin, AuthMethod::Proxy)
-                        .await?;
-                state.metrics.auth_ok_total.fetch_add(1, Ordering::Relaxed);
-                return Ok(id);
+            match proxy::authenticate_proxy(proxy_cfg, &parts.headers, peer_ip, false) {
+                Ok(Some(pid)) => {
+                    let id = identity_from_groups(
+                        state,
+                        pid.sub,
+                        pid.groups,
+                        pid.admin,
+                        AuthMethod::Proxy,
+                    )
+                    .await?;
+                    state.metrics.auth_ok_total.fetch_add(1, Ordering::Relaxed);
+                    return Ok(id);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    state
+                        .metrics
+                        .auth_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(ApiError::BadRequest(
+                        "malformed or duplicate proxy headers".into(),
+                    ));
+                }
             }
         }
 

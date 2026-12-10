@@ -1,10 +1,10 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
@@ -17,7 +17,6 @@ use hyper_util::{
     server::conn::auto::Builder as ConnBuilder,
 };
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 use tower::Service;
 use tower_http::trace::TraceLayer;
 
@@ -120,7 +119,7 @@ async fn serve_tls(
     key_file: &Path,
     router: Router,
 ) -> Result<()> {
-    let acceptor = load_tls_acceptor(cert_file, key_file)?;
+    let acceptor = oath::tls::load_tls_acceptor(cert_file, key_file)?;
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding TLS listener on {addr}"))?;
@@ -156,29 +155,6 @@ async fn serve_tls(
             }
         }
     }
-}
-
-fn load_tls_acceptor(cert_file: &Path, key_file: &Path) -> Result<TlsAcceptor> {
-    let cert_bytes = std::fs::read(cert_file)
-        .with_context(|| format!("reading TLS cert {}", cert_file.display()))?;
-    let mut cert_reader = std::io::BufReader::new(cert_bytes.as_slice());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("parsing PEM certificate chain")?;
-
-    let key_bytes = std::fs::read(key_file)
-        .with_context(|| format!("reading TLS key {}", key_file.display()))?;
-    let mut key_reader = std::io::BufReader::new(key_bytes.as_slice());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .context("parsing PEM private key")?
-        .ok_or_else(|| anyhow!("no private key found in {}", key_file.display()))?;
-
-    let mut cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("configuring rustls ServerConfig")?;
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
 fn prepare_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
