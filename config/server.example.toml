@@ -1,0 +1,67 @@
+# Gate server configuration example
+# Copy to server.toml and adjust paths/secrets before running `gate serve -f server.toml`.
+
+listen = "[::]:8443"
+origin = "https://auth.servworks.dev"
+domain = "auth.servworks.dev"
+allowed-hosts = []
+
+# Optional native PQ TLS 1.3 (rustls aws-lc-rs X25519MLKEM768)
+# [tls]
+# cert-file = "/run/credentials/gate.service/tls-cert"
+# key-file = "/run/credentials/gate.service/tls-key"
+
+[database]
+url = "sqlite:///var/lib/gate/gate.db"
+# url = "postgres://gate@localhost/gate"
+
+# Embedded Kanidm IDM engine (WebAuthn passkeys, OIDC, LDAP, users/groups)
+[kanidm]
+enabled = true
+db-path = "/var/lib/gate/kanidm.db"
+internal-bind = "127.0.0.1:18443"
+# ldap-listen = "[::]:636"
+admin-sock = "/run/gate/kanidm-admin.sock"
+enable-ui = false
+threads = 4
+
+# Master Servworks PQ JWS signing authority
+[auth.token]
+mldsa65-secret-file = "/run/credentials/gate.service/token-mldsa65"
+# hs512-secret-file = "/run/credentials/gate.service/token-hs512"
+issuer = "https://auth.servworks.dev/"
+audience = "gate"
+require-registered-jti = false
+default-ttl = "1h"
+max-ttl = "30d"
+
+# Optional upstream reverse-proxy auth (requires at least one trust anchor)
+# [auth.proxy]
+# trusted-proxies = ["127.0.0.1", "::1"]
+# proxy-secret-file = "/run/credentials/gate.service/proxy-secret"
+# header = "X-Forwarded-Preferred-Username"
+# groups-header = "X-Forwarded-Groups"
+# admin-group = "servworks_admins"
+
+# Built-in Caddy/Nginx/Traefik forward-auth endpoint (GET /api/v1/auth/forward)
+[forward-auth]
+# proxy-secret-file = "/run/credentials/gate.service/forward-proxy-secret"
+login-url = "/ui/login"
+admin-group = "servworks_admins"
+
+# Optional revocation webhook fan-out to sibling Servworks services
+# [[revocation.webhooks]]
+# url = "https://silo.example.com/api/v1/internal/revocations"
+# bearer-token-file = "/run/credentials/gate.service/webhook-token"
+
+# Optional bootstrap Kanidm group -> Servworks claims policies
+[policies.servworks_admins]
+description = "Full administrative access across all Servworks services"
+admin = true
+audiences = ["bank", "cast", "silo", "veco", "warp", "gate"]
+
+[policies.silo_readers]
+description = "Read-only access to production Silo buckets"
+audiences = ["silo"]
+[policies.silo_readers.claims.silo.buckets."prod-*"]
+read = true

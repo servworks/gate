@@ -1,0 +1,190 @@
+use std::{sync::atomic::Ordering, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::server::{
+    AppState,
+    api::ApiError,
+    auth::Identity,
+    db::tokens,
+    token::{GatePermission, ServworksClaims, TokenAlg},
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/tokens", get(list_tokens).post(create_token))
+        .route("/api/v1/tokens/{jti}", delete(revoke_token))
+        .route("/api/v1/revocations", get(list_revocations))
+}
+
+pub fn well_known_routes() -> Router<AppState> {
+    Router::new().route("/.well-known/servworks-pq-jwks.json", get(pq_jwks))
+}
+
+async fn pq_jwks(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let verifier = state
+        .token_verifier
+        .as_ref()
+        .ok_or_else(|| ApiError::NotFound("token authority not configured".into()))?;
+    Ok(Json(json!({
+        "issuer": verifier.issuer,
+        "algorithms": verifier.supported_algs(),
+        "mldsa65_public_key": verifier.mldsa65_public_key_b64(),
+    })))
+}
+
+async fn list_tokens(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Value>, ApiError> {
+    let sub = identity.require_signed_in()?;
+    let filter = if identity.allows(GatePermission::TokensRead) {
+        None
+    } else {
+        Some(sub)
+    };
+    let rows = tokens::list(&state.db, filter)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "tokens": rows })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTokenRequest {
+    sub: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
+    audiences: Vec<String>,
+    #[serde(default)]
+    claims: ServworksClaims,
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Json(req): Json<CreateTokenRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    identity.require(GatePermission::TokensWrite)?;
+    if req.claims.admin && !identity.admin {
+        return Err(ApiError::Forbidden(
+            "only admins may mint admin tokens".into(),
+        ));
+    }
+    let verifier = state
+        .token_verifier
+        .as_ref()
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("token signer is not configured")))?;
+    let alg = match req.alg.as_deref() {
+        Some(a) => Some(
+            a.parse::<TokenAlg>()
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let (default_ttl, max_ttl) = state.config.auth.token.as_ref().map_or(
+        (Duration::from_secs(3600), Duration::from_secs(30 * 86400)),
+        |t| (t.default_ttl, t.max_ttl),
+    );
+    let ttl = match req.ttl_seconds {
+        Some(s) if s > 0 => Duration::from_secs(s).min(max_ttl),
+        Some(_) => return Err(ApiError::BadRequest("ttl_seconds must be > 0".into())),
+        None => default_ttl,
+    };
+    let audiences = if req.audiences.is_empty() {
+        vec!["gate".into()]
+    } else {
+        req.audiences
+    };
+    let name = req.name.unwrap_or_else(|| "api-token".into());
+    let (encoded, claims, used_alg) = verifier
+        .issue(req.sub.clone(), ttl, audiences.clone(), req.claims, alg)
+        .map_err(ApiError::Internal)?;
+    tokens::insert(
+        &state.db,
+        &claims.jti,
+        &name,
+        &req.sub,
+        used_alg.as_str(),
+        &audiences,
+        claims.exp as i64,
+    )
+    .await
+    .map_err(ApiError::Internal)?;
+    state
+        .metrics
+        .tokens_minted_total
+        .fetch_add(1, Ordering::Relaxed);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "token": encoded,
+            "jti": claims.jti,
+            "sub": claims.sub,
+            "alg": used_alg.as_str(),
+            "audiences": audiences,
+            "expires_at": claims.exp,
+        })),
+    ))
+}
+
+async fn revoke_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(jti): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let sub = identity.require_signed_in()?;
+    if !identity.allows(GatePermission::TokensRevoke) {
+        let existing = tokens::get(&state.db, &jti)
+            .await
+            .map_err(ApiError::Internal)?;
+        match existing {
+            Some(rec) if rec.subject == sub => {}
+            _ => {
+                return Err(ApiError::Forbidden(
+                    "insufficient permissions to revoke token".into(),
+                ));
+            }
+        }
+    }
+    tokens::revoke(&state.db, &jti)
+        .await
+        .map_err(ApiError::Internal)?;
+    state
+        .metrics
+        .tokens_revoked_total
+        .fetch_add(1, Ordering::Relaxed);
+    state.dispatch_revocation_webhooks(jti);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RevocationsQuery {
+    #[serde(default)]
+    since: Option<i64>,
+}
+
+async fn list_revocations(
+    State(state): State<AppState>,
+    identity: Identity,
+    Query(q): Query<RevocationsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    identity.require_signed_in()?;
+    let rows = tokens::list_revocations(&state.db, q.since)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "revocations": rows })))
+}

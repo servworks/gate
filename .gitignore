@@ -1,0 +1,9 @@
+/target
+/result
+/gate
+/.direnv
+PLAN*.md
+plans/
+*.db
+*.db-shm
+*.db-wal
