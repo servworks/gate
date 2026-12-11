@@ -75,6 +75,18 @@ impl EmbeddedKanidm {
         };
         k.http_client_address_info = HttpAddressInfo::XForwardForAllSourcesTrusted;
         k.tls_config = Some(tls);
+        if let Some(ref ob) = cfg.kanidm.online_backup {
+            if let Some(ref p) = ob.path {
+                std::fs::create_dir_all(p)?;
+            }
+            k.online_backup = Some(kanidmd_core::config::OnlineBackup {
+                path: ob.path.clone(),
+                schedule: ob.schedule.clone(),
+                versions: ob.versions,
+                enabled: ob.enabled,
+                ..Default::default()
+            });
+        }
         if let Some(ref sock) = cfg.kanidm.admin_sock {
             if let Some(parent) = sock.parent()
                 && !parent.as_os_str().is_empty()

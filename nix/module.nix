@@ -3,7 +3,7 @@ self:
 let
   cfg = config.services.gate;
   tomlFormat = pkgs.formats.toml { };
-  baseSettings = lib.recursiveUpdate {
+  baseSettings = lib.recursiveUpdate ({
     listen = cfg.listen;
     origin = cfg.origin;
     domain = cfg.domain;
@@ -17,8 +17,15 @@ let
       threads = cfg.kanidm.threads;
     } // lib.optionalAttrs (cfg.kanidm.ldapListen != null) {
       ldap-listen = cfg.kanidm.ldapListen;
+    } // lib.optionalAttrs cfg.kanidm.onlineBackup.enable {
+      online-backup = {
+        enabled = true;
+        path = cfg.kanidm.onlineBackup.path;
+        schedule = cfg.kanidm.onlineBackup.schedule;
+        versions = cfg.kanidm.onlineBackup.versions;
+      };
     };
-    auth = {
+    auth = lib.optionalAttrs (cfg.mldsa65SecretFile != null || cfg.hs512SecretFile != null) {
       token = {
         issuer = cfg.issuer;
         audience = cfg.audience;
@@ -37,7 +44,12 @@ let
     } // lib.optionalAttrs (cfg.forwardAuth.proxySecretFile != null) {
       proxy-secret-file = "/run/credentials/gate.service/forward-proxy-secret";
     };
-  } cfg.settings;
+  } // lib.optionalAttrs (cfg.tlsCertFile != null && cfg.tlsKeyFile != null) {
+    tls = {
+      cert-file = "/run/credentials/gate.service/tls-cert";
+      key-file = "/run/credentials/gate.service/tls-key";
+    };
+  }) cfg.settings;
 
   configFile = tomlFormat.generate "gate-server.toml" baseSettings;
 
@@ -52,7 +64,7 @@ let
     exec /run/current-system/sw/bin/systemd-run \
       --wait --pipe --collect --quiet \
       -p User=gate -p Group=gate \
-      -p StateDirectory=gate -p RuntimeDirectory=gate \
+      -p ReadWritePaths=/var/lib/gate -p ReadWritePaths=/run/gate \
       ${lib.concatMapStringsSep " " (c: "-p LoadCredential=${lib.escapeShellArg c}") credentials} \
       ${cfg.package}/bin/gate -f ${configFile} admin "$@"
   '';
@@ -158,6 +170,24 @@ in
         type = lib.types.int;
         default = 4;
         description = "Worker threads for embedded Kanidm.";
+      };
+      onlineBackup = {
+        enable = lib.mkEnableOption "scheduled embedded Kanidm online backups";
+        path = lib.mkOption {
+          type = lib.types.str;
+          default = "/var/lib/gate/backups";
+          description = "Directory where online Kanidm backups are written.";
+        };
+        schedule = lib.mkOption {
+          type = lib.types.str;
+          default = "00 03 * * *";
+          description = "Cron schedule for embedded Kanidm online backups.";
+        };
+        versions = lib.mkOption {
+          type = lib.types.int;
+          default = 7;
+          description = "Number of backup versions to retain.";
+        };
       };
     };
 

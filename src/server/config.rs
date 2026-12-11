@@ -59,6 +59,31 @@ pub struct DatabaseConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub struct KanidmOnlineBackupConfig {
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default = "default_backup_schedule")]
+    pub schedule: String,
+    #[serde(default = "default_backup_versions")]
+    pub versions: usize,
+    #[serde(default = "default_backup_enabled")]
+    pub enabled: bool,
+}
+
+fn default_backup_schedule() -> String {
+    "00 03 * * *".into()
+}
+
+fn default_backup_versions() -> usize {
+    7
+}
+
+fn default_backup_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct KanidmConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -78,6 +103,8 @@ pub struct KanidmConfig {
     pub threads: usize,
     #[serde(default, alias = "service_token_file")]
     pub service_token_file: Option<PathBuf>,
+    #[serde(default, alias = "online_backup")]
+    pub online_backup: Option<KanidmOnlineBackupConfig>,
 }
 
 impl Default for KanidmConfig {
@@ -92,6 +119,7 @@ impl Default for KanidmConfig {
             enable_ui: false,
             threads: default_kanidm_threads(),
             service_token_file: None,
+            online_backup: None,
         }
     }
 }

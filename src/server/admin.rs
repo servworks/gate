@@ -106,6 +106,14 @@ pub enum KanidmAdminCommand {
     Backup { out: PathBuf },
     /// Restore embedded Kanidm database from a backup file
     Restore { input: PathBuf },
+    /// Recover a built-in account (admin / idm_admin) over the live admin socket
+    RecoverAccount {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename embedded Kanidm domain offline to match server.toml
+    DomainRename,
 }
 
 pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> {
@@ -263,8 +271,55 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 KanidmAdminCommand::Restore { input } => {
                     kanidmd_core::restore_server_core(&kcfg, &input).await;
                 }
+                KanidmAdminCommand::RecoverAccount { name, json } => {
+                    let password = recover_account_via_socket(&kcfg.adminbindpath, &name).await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&serde_json::json!({
+                                "account": name,
+                                "password": password,
+                            }))?
+                        );
+                    } else {
+                        println!("{password}");
+                    }
+                }
+                KanidmAdminCommand::DomainRename => {
+                    kanidmd_core::domain_rename_core(&kcfg).await;
+                }
             }
             Ok(())
+        }
+    }
+}
+
+async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(sock_path)
+        .await
+        .with_context(|| format!("connecting to kanidm admin socket {sock_path}"))?;
+    let req = serde_json::to_vec(&kanidmd_core::admin::AdminTaskRequest::RecoverAccount {
+        name: name.to_owned(),
+    })?;
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("unexpected EOF from kanidm admin socket");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Ok(resp) = serde_json::from_slice::<kanidmd_core::admin::AdminTaskResponse>(&buf) {
+            return match resp {
+                kanidmd_core::admin::AdminTaskResponse::RecoverAccount { password } => Ok(password),
+                kanidmd_core::admin::AdminTaskResponse::Error => {
+                    anyhow::bail!("kanidm admin socket returned Error recovering {name}")
+                }
+                other => anyhow::bail!("unexpected admin response: {other:?}"),
+            };
         }
     }
 }

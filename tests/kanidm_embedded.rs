@@ -45,6 +45,7 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
             enable_ui: false,
             threads: 2,
             service_token_file: None,
+            online_backup: None,
         },
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
