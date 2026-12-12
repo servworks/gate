@@ -92,6 +92,8 @@ pub struct TokenAuthConfig {
     pub mldsa65_secret_file: Option<PathBuf>,
     #[serde(default, alias = "mldsa65_pubkey_file")]
     pub mldsa65_pubkey_file: Option<PathBuf>,
+    #[serde(default, alias = "verify_mldsa65_pubkey_files")]
+    pub verify_mldsa65_pubkey_files: Vec<PathBuf>,
     #[serde(default, alias = "hs256_secret_file")]
     pub hs256_secret_file: Option<PathBuf>,
     #[serde(default, alias = "jwks_url")]
@@ -100,6 +102,8 @@ pub struct TokenAuthConfig {
     pub jwks_refresh_secs: u64,
     #[serde(default, alias = "revocations_url")]
     pub revocations_url: Option<String>,
+    #[serde(default, alias = "revocations_bearer_token_file")]
+    pub revocations_bearer_token_file: Option<PathBuf>,
     #[serde(default, alias = "revocation_webhook_secret_file")]
     pub revocation_webhook_secret_file: Option<PathBuf>,
     #[serde(default)]
@@ -141,10 +145,12 @@ impl Default for TokenAuthConfig {
             hs512_secret_file: None,
             mldsa65_secret_file: None,
             mldsa65_pubkey_file: None,
+            verify_mldsa65_pubkey_files: Vec::new(),
             hs256_secret_file: None,
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocation_webhook_secret_file: None,
             issuer: None,
             audience: None,
@@ -165,6 +171,7 @@ impl TokenAuthConfig {
             self.hs512_secret_file.is_some()
                 || self.mldsa65_secret_file.is_some()
                 || self.mldsa65_pubkey_file.is_some()
+                || !self.verify_mldsa65_pubkey_files.is_empty()
                 || self.hs256_secret_file.is_some()
                 || self
                     .jwks_url
@@ -173,6 +180,13 @@ impl TokenAuthConfig {
             "[auth.token] requires at least one key file or jwks-url"
         );
         Ok(())
+    }
+
+    pub fn load_revocations_bearer_token(&self) -> Result<Option<Zeroizing<String>>> {
+        match self.revocations_bearer_token_file.as_deref() {
+            Some(p) => Ok(Some(load_secret_file(p, "revocations-bearer-token-file")?)),
+            None => Ok(None),
+        }
     }
 
     pub fn load_revocation_webhook_secret(&self) -> Result<Option<Zeroizing<String>>> {
@@ -195,6 +209,10 @@ impl TokenAuthConfig {
             Some(p) => Some(load_mldsa65_pubkey_file(&resolve_credential_path(p))?),
             None => None,
         };
+        let mut extra_pks = Vec::with_capacity(self.verify_mldsa65_pubkey_files.len());
+        for p in &self.verify_mldsa65_pubkey_files {
+            extra_pks.push(load_mldsa65_pubkey_file(&resolve_credential_path(p))?);
+        }
         let hs256 = match self.hs256_secret_file.as_deref() {
             Some(p) => Some(load_hmac_key_file(&resolve_credential_path(p), 32)?),
             None => None,
@@ -207,6 +225,7 @@ impl TokenAuthConfig {
             self.issuer.clone(),
             self.audience.clone(),
         )?
+        .with_extra_mldsa65_pubkeys(extra_pks)
         .with_default_alg(self.default_alg);
         let has_jwks = self
             .jwks_url

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 
 use crate::client::build_http_client;
+use crate::config::resolve_credential_path;
 use crate::token::{
     RevocationEntry, RevocationFeed, RevocationWebhookPayload, verify_revocation_webhook,
 };
@@ -49,7 +50,51 @@ pub fn verify_and_parse_revocation_webhook(
 pub struct RevocationPollerConfig {
     pub url: String,
     pub bearer_token: Option<String>,
+    pub bearer_token_file: Option<PathBuf>,
     pub interval: Duration,
+}
+
+impl RevocationPollerConfig {
+    /// Creates a poller config with optional static bearer token or reloadable token file.
+    pub fn new(
+        url: impl Into<String>,
+        bearer_token: Option<String>,
+        bearer_token_file: Option<PathBuf>,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            bearer_token,
+            bearer_token_file,
+            interval,
+        }
+    }
+
+    async fn resolve_bearer_token(&self) -> Option<String> {
+        if let Some(ref path) = self.bearer_token_file {
+            let resolved = resolve_credential_path(path);
+            match tokio::fs::read_to_string(&resolved).await {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                    tracing::warn!(
+                        path = %resolved.display(),
+                        "revocations bearer token file is empty"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %resolved.display(),
+                        %err,
+                        "failed reading revocations bearer token file"
+                    );
+                }
+            }
+        }
+        self.bearer_token.clone()
+    }
 }
 
 fn load_cursor(path: &Path) -> Option<i64> {
@@ -135,18 +180,27 @@ where
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            if let Ok(entries) =
-                fetch_revocations(&client, &cfg.url, cursor, cfg.bearer_token.as_deref()).await
-                && !entries.is_empty()
-            {
-                let max_ts = entries.iter().filter_map(|e| e.revoked_at).max();
-                if on_entries(entries).await.is_ok()
-                    && let Some(ts) = max_ts
-                {
-                    cursor = Some(ts);
-                    if let Some(ref p) = cursor_path {
-                        save_cursor(p, ts);
+            let bearer = cfg.resolve_bearer_token().await;
+            match fetch_revocations(&client, &cfg.url, cursor, bearer.as_deref()).await {
+                Ok(entries) if !entries.is_empty() => {
+                    let max_ts = entries.iter().filter_map(|e| e.revoked_at).max();
+                    match on_entries(entries).await {
+                        Ok(()) => {
+                            if let Some(ts) = max_ts {
+                                cursor = Some(ts);
+                                if let Some(ref p) = cursor_path {
+                                    save_cursor(p, ts);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(url = %cfg.url, %err, "failed persisting revocation entries");
+                        }
                     }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(url = %cfg.url, %err, "revocation poll failed");
                 }
             }
         }

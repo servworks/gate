@@ -1,5 +1,6 @@
 pub mod health;
 pub mod policies;
+pub mod portal;
 pub mod tokens;
 
 use axum::{
@@ -53,6 +54,7 @@ impl IntoResponse for ApiError {
 }
 
 async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+    let trace_ctx = oath::observability::TraceContext::from_headers_or_new(req.headers());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
@@ -61,6 +63,9 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if let Ok(tp) = HeaderValue::from_str(&trace_ctx.to_header_value()) {
+        headers.insert("traceparent", tp);
+    }
     resp
 }
 
@@ -69,6 +74,7 @@ pub fn control_router(state: AppState) -> Router<AppState> {
         .merge(auth::endpoints::routes())
         .merge(tokens::routes())
         .merge(policies::routes())
+        .merge(portal::routes())
         .layer(middleware::from_fn(security_headers));
 
     Router::new()

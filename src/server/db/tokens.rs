@@ -142,6 +142,39 @@ pub async fn revoke(pool: &DbPool, jti: &str) -> Result<()> {
     }
 }
 
+pub async fn revoke_all_for_subject(pool: &DbPool, subject: &str) -> Result<Vec<(String, i64)>> {
+    let now = unix_now() as i64;
+    let active: Vec<TokenRecord> = list(pool, Some(subject))
+        .await?
+        .into_iter()
+        .filter(|r| !r.revoked)
+        .collect();
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    match pool {
+        DbPool::Sqlite(conn) => {
+            let guard = conn.lock().await;
+            guard
+                .execute(
+                    "UPDATE tokens SET revoked = 1, revoked_at = COALESCE(revoked_at, ?1) WHERE subject = ?2 AND revoked = 0",
+                    params![now, subject],
+                )
+                .context("revoking all subject tokens in SQLite")?;
+        }
+        DbPool::Postgres(client) => {
+            client
+                .execute(
+                    "UPDATE tokens SET revoked = TRUE, revoked_at = COALESCE(revoked_at, $1) WHERE subject = $2 AND revoked = FALSE",
+                    &[&now, &subject],
+                )
+                .await
+                .context("revoking all subject tokens in PostgreSQL")?;
+        }
+    }
+    Ok(active.into_iter().map(|r| (r.jti, r.expires_at)).collect())
+}
+
 pub async fn list(pool: &DbPool, subject_filter: Option<&str>) -> Result<Vec<TokenRecord>> {
     match pool {
         DbPool::Sqlite(conn) => {

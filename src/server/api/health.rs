@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, State},
-    http::{StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
+use oath::observability::{ReadyzResponse, is_direct_loopback};
 use serde_json::json;
 
 use crate::server::{AppState, api::ApiError, auth::Identity};
@@ -36,41 +38,34 @@ async fn readyz(State(state): State<AppState>) -> Response {
         Some(k) => k.status_ok().await,
         None => true,
     };
-    if db_ok && kanidm_ok {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "service": "gate",
-                "database": "ok",
-                "kanidm": if state.kanidm.is_some() { "ok" } else { "disabled" },
-            })),
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "service": "gate",
-                "database": if db_ok { "ok" } else { "error" },
-                "kanidm": if kanidm_ok { "ok" } else { "error" },
-            })),
-        )
-            .into_response()
+    let mut checks = BTreeMap::new();
+    checks.insert("database".into(), if db_ok { "ok" } else { "error" }.into());
+    if state.kanidm.is_some() {
+        checks.insert(
+            "kanidm".into(),
+            if kanidm_ok { "ok" } else { "error" }.into(),
+        );
     }
+    let (ready, payload) = ReadyzResponse::new("gate", env!("CARGO_PKG_VERSION"), checks);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(payload)).into_response()
 }
 
 async fn metrics(
     State(state): State<AppState>,
+    headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     identity: Identity,
 ) -> Result<Response, ApiError> {
-    let is_loopback =
-        peer.is_some_and(|Extension(ConnectInfo(addr))| addr.ip().to_canonical().is_loopback());
+    let peer_ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let is_loopback = is_direct_loopback(peer_ip, &headers);
     if !is_loopback && !identity.admin {
         return Err(ApiError::Forbidden(
-            "metrics endpoint requires loopback peer or admin identity".into(),
+            "metrics endpoint requires direct loopback peer or admin identity".into(),
         ));
     }
     Ok((

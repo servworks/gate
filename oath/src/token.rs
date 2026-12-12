@@ -215,6 +215,7 @@ pub struct TokenVerifier {
     mldsa65_sk: Option<Arc<PrivateKey>>,
     mldsa65_pk: Option<Arc<PublicKey>>,
     mldsa65_kid: Option<String>,
+    static_mldsa65_pks: Arc<Vec<(String, PublicKey)>>,
     extra_mldsa65_pks: Arc<RwLock<Vec<(String, PublicKey)>>>,
     hs256: Option<Arc<Zeroizing<Vec<u8>>>>,
     pub issuer: Option<String>,
@@ -264,6 +265,7 @@ impl TokenVerifier {
             mldsa65_sk: mldsa65_sk.map(Arc::new),
             mldsa65_pk: derived_pk.map(Arc::new),
             mldsa65_kid: kid,
+            static_mldsa65_pks: Arc::new(Vec::new()),
             extra_mldsa65_pks: Arc::new(RwLock::new(Vec::new())),
             hs256: hs256.map(|k| Arc::new(Zeroizing::new(k))),
             issuer,
@@ -280,6 +282,20 @@ impl TokenVerifier {
         self
     }
 
+    pub fn with_extra_mldsa65_pubkeys(mut self, keys: Vec<PublicKey>) -> Self {
+        let mut list = Vec::with_capacity(keys.len());
+        for pk in keys {
+            let kid = mldsa65_kid(&pk);
+            if self.mldsa65_kid.as_deref() != Some(kid.as_str())
+                && !list.iter().any(|(k, _)| k == &kid)
+            {
+                list.push((kid, pk));
+            }
+        }
+        self.static_mldsa65_pks = Arc::new(list);
+        self
+    }
+
     pub fn set_jwks_keys(&self, keys: Vec<(String, PublicKey)>) {
         if let Ok(mut guard) = self.extra_mldsa65_pks.write() {
             *guard = keys;
@@ -290,13 +306,17 @@ impl TokenVerifier {
         if self.mldsa65_kid.as_deref() == Some(kid) {
             return true;
         }
+        if self.static_mldsa65_pks.iter().any(|(k, _)| k == kid) {
+            return true;
+        }
         self.extra_mldsa65_pks
             .read()
             .is_ok_and(|g| g.iter().any(|(k, _)| k == kid))
     }
 
     pub fn jwks_key_count(&self) -> usize {
-        self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0)
+        self.static_mldsa65_pks.len()
+            + self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn with_default_alg(mut self, alg: Option<TokenAlg>) -> Self {
@@ -340,6 +360,15 @@ impl TokenVerifier {
                 alg: "ML-DSA-65".into(),
                 public_key: URL_SAFE_NO_PAD.encode((**pk).clone().into_bytes()),
             });
+        }
+        for (kid, pk) in self.static_mldsa65_pks.iter() {
+            if !keys.iter().any(|k| k.kid == *kid) {
+                keys.push(PqJwkEntry {
+                    kid: kid.clone(),
+                    alg: "ML-DSA-65".into(),
+                    public_key: URL_SAFE_NO_PAD.encode(pk.clone().into_bytes()),
+                });
+            }
         }
         if let Ok(extra) = self.extra_mldsa65_pks.read() {
             for (kid, pk) in extra.iter() {
@@ -523,6 +552,11 @@ impl TokenVerifier {
                     {
                         candidates.push((**pk).clone());
                     }
+                    for (k, pk) in self.static_mldsa65_pks.iter() {
+                        if k == want_kid {
+                            candidates.push(pk.clone());
+                        }
+                    }
                     if let Ok(extra) = self.extra_mldsa65_pks.read() {
                         for (k, pk) in extra.iter() {
                             if k == want_kid {
@@ -534,6 +568,9 @@ impl TokenVerifier {
                 if candidates.is_empty() {
                     if let Some(ref pk) = self.mldsa65_pk {
                         candidates.push((**pk).clone());
+                    }
+                    for (_, pk) in self.static_mldsa65_pks.iter() {
+                        candidates.push(pk.clone());
                     }
                     if let Ok(extra) = self.extra_mldsa65_pks.read() {
                         for (_, pk) in extra.iter() {
@@ -944,5 +981,68 @@ mod tests {
         assert_eq!(parsed.sub, "bob");
         assert_eq!(parsed.jti, issued.jti);
         assert!(parsed.servworks.silo.unwrap().create_bucket);
+    }
+
+    #[test]
+    fn multi_kid_rotation_overlap_and_retirement() {
+        let (old_pk, old_sk) = KG::try_keygen().expect("keygen");
+        let (new_pk, new_sk) = KG::try_keygen().expect("keygen");
+
+        let old_issuer = TokenVerifier::from_materials(
+            None,
+            Some(old_sk),
+            Some(old_pk.clone()),
+            None,
+            Some("https://auth.example.com".into()),
+            None,
+        )
+        .unwrap();
+        let (old_tok, _, _) = old_issuer
+            .issue(
+                "alice".into(),
+                Duration::from_secs(600),
+                vec![],
+                ServworksClaims::default(),
+                Some(TokenAlg::MlDsa65),
+            )
+            .unwrap();
+
+        let overlap = TokenVerifier::from_materials(
+            None,
+            Some(new_sk.clone()),
+            Some(new_pk.clone()),
+            None,
+            Some("https://auth.example.com".into()),
+            None,
+        )
+        .unwrap()
+        .with_extra_mldsa65_pubkeys(vec![old_pk]);
+
+        let (new_tok, _, _) = overlap
+            .issue(
+                "bob".into(),
+                Duration::from_secs(600),
+                vec![],
+                ServworksClaims::default(),
+                Some(TokenAlg::MlDsa65),
+            )
+            .unwrap();
+
+        assert_eq!(overlap.pq_jwks().keys.len(), 2);
+        assert_eq!(overlap.verify(&old_tok).unwrap().sub, "alice");
+        assert_eq!(overlap.verify(&new_tok).unwrap().sub, "bob");
+
+        let retired = TokenVerifier::from_materials(
+            None,
+            Some(new_sk),
+            Some(new_pk),
+            None,
+            Some("https://auth.example.com".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(retired.pq_jwks().keys.len(), 1);
+        assert!(retired.verify(&old_tok).is_err());
+        assert_eq!(retired.verify(&new_tok).unwrap().sub, "bob");
     }
 }

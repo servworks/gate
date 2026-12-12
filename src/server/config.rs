@@ -157,7 +157,7 @@ impl Default for ForwardAuthConfig {
 }
 
 fn default_forward_login_url() -> String {
-    "/ui/login".into()
+    "/portal".into()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -182,6 +182,8 @@ pub struct RevocationWebhookConfig {
 pub struct BackupConfig {
     #[serde(default)]
     pub s3: Option<S3BackupConfig>,
+    #[serde(default, alias = "interval_secs")]
+    pub interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

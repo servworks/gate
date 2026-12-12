@@ -45,19 +45,24 @@ pub enum TokenAdminCommand {
     },
     /// Print the configured verify-only ML-DSA-65 public key
     Pubkey,
+    /// Generate a replacement ML-DSA-65 keypair and print zero-downtime rotation instructions
+    Rotate {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Mint a new cross-service PQ JWS token and record it in the ledger
     Create {
         #[arg(long)]
         sub: String,
         #[arg(long)]
         alg: Option<TokenAlg>,
-        #[arg(long = "aud")]
+        #[arg(long = "aud", alias = "audience")]
         audiences: Vec<String>,
         #[arg(long = "group")]
         groups: Vec<String>,
         #[arg(long)]
         admin: bool,
-        #[arg(long, default_value = "30d", value_parser = humantime::parse_duration)]
+        #[arg(long, alias = "validity", default_value = "30d", value_parser = humantime::parse_duration)]
         ttl: Duration,
         #[arg(long, default_value = "admin-cli")]
         name: String,
@@ -100,6 +105,13 @@ pub enum DbAdminCommand {
         #[arg(long)]
         s3_url: Option<String>,
     },
+    /// Download and verify readability/decryption of a backup object in [backup.s3]
+    VerifyBackup {
+        #[arg(long)]
+        s3_key: Option<String>,
+        #[arg(long)]
+        s3_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -137,6 +149,12 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
     {
         return run_token_keygen(alg, out);
     }
+    if let AdminCommand::Token {
+        command: TokenAdminCommand::Rotate { out },
+    } = cmd
+    {
+        return run_token_rotate(&out);
+    }
 
     let path = config_path
         .or_else(|| std::env::var_os("GATE_SERVER_CONFIG").map(PathBuf::from))
@@ -145,7 +163,7 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
 
     match cmd {
         AdminCommand::Token { command } => match command {
-            TokenAdminCommand::Keygen { .. } => unreachable!(),
+            TokenAdminCommand::Keygen { .. } | TokenAdminCommand::Rotate { .. } => unreachable!(),
             TokenAdminCommand::Pubkey => {
                 let verifier = cfg
                     .load_token_verifier()?
@@ -324,6 +342,24 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
                 Ok(())
             }
+            DbAdminCommand::VerifyBackup { s3_key, s3_url } => {
+                let mut s3 = cfg
+                    .backup
+                    .s3
+                    .clone()
+                    .ok_or_else(|| anyhow!("[backup.s3] is not configured"))?;
+                let key = if let Some(u) = s3_url.as_deref() {
+                    let (bucket, parsed_key) = crate::server::backup::parse_s3_url(u)?;
+                    s3.bucket = bucket;
+                    s3.prefix.clear();
+                    parsed_key
+                } else {
+                    s3_key.ok_or_else(|| anyhow!("specify --s3-key or --s3-url"))?
+                };
+                let size = crate::server::backup::verify_s3_backup(&s3, &key).await?;
+                println!("Verified backup {key} ({size} bytes)");
+                Ok(())
+            }
         },
         AdminCommand::Kanidm { command } => {
             let dummy_tls = kanidmd_core::config::TlsConfiguration {
@@ -431,6 +467,21 @@ async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<Strin
             };
         }
     }
+}
+
+fn run_token_rotate(out: &std::path::Path) -> Result<()> {
+    let (seed, pk) = generate_mldsa65_keypair_b64();
+    write_secret_file(out, &seed)?;
+    let pub_path = out.with_extension("pub");
+    std::fs::write(&pub_path, format!("{pk}\n"))
+        .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
+    eprintln!(
+        "Generated replacement ML-DSA-65 keypair:\n  secret: {}\n  pubkey: {}\n\nZero-downtime rotation steps:\n  1. Keep old public key in [auth.token] verify-mldsa65-pubkey-files\n  2. Point mldsa65-secret-file at {}\n  3. Reload gate (both old and new kids appear in /.well-known/servworks-pq-jwks.json)\n  4. After max token TTL expires, remove the old pubkey from verify-mldsa65-pubkey-files",
+        out.display(),
+        pub_path.display(),
+        out.display()
+    );
+    Ok(())
 }
 
 fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {

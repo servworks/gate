@@ -36,6 +36,9 @@ let
       }
       // lib.optionalAttrs (cfg.hs512SecretFile != null) {
         hs512-secret-file = "/run/credentials/gate.service/token-hs512";
+      }
+      // lib.optionalAttrs (cfg.verifyMldsa65PubkeyFiles != [ ]) {
+        verify-mldsa65-pubkey-files = cfg.verifyMldsa65PubkeyFiles;
       };
     };
     forward-auth = {
@@ -53,20 +56,28 @@ let
       bearer-token-file = "/run/credentials/gate.service/revocation-wh-${toString i}-bearer";
     }) cfg.revocationWebhooks;
   } // lib.optionalAttrs cfg.backup.s3.enable {
-    backup.s3 = {
-      endpoint = cfg.backup.s3.endpoint;
-      bucket = cfg.backup.s3.bucket;
-      prefix = cfg.backup.s3.prefix;
-      region = cfg.backup.s3.region;
-      force-path-style = cfg.backup.s3.forcePathStyle;
-    } // lib.optionalAttrs (cfg.backup.s3.accessKeyFile != null) {
-      access-key-file = "/run/credentials/gate.service/backup-s3-access-key";
-    } // lib.optionalAttrs (cfg.backup.s3.secretKeyFile != null) {
-      secret-key-file = "/run/credentials/gate.service/backup-s3-secret-key";
-    } // lib.optionalAttrs (cfg.backup.s3.credentialsUrl != null) {
-      credentials-url = cfg.backup.s3.credentialsUrl;
-    } // lib.optionalAttrs (cfg.backup.s3.tokenFile != null) {
-      token-file = "/run/credentials/gate.service/backup-s3-token";
+    backup = {
+      s3 = {
+        endpoint = cfg.backup.s3.endpoint;
+        bucket = cfg.backup.s3.bucket;
+        prefix = cfg.backup.s3.prefix;
+        region = cfg.backup.s3.region;
+        force-path-style = cfg.backup.s3.forcePathStyle;
+      } // lib.optionalAttrs (cfg.backup.s3.accessKeyFile != null) {
+        access-key-file = "/run/credentials/gate.service/backup-s3-access-key";
+      } // lib.optionalAttrs (cfg.backup.s3.secretKeyFile != null) {
+        secret-key-file = "/run/credentials/gate.service/backup-s3-secret-key";
+      } // lib.optionalAttrs (cfg.backup.s3.credentialsUrl != null) {
+        credentials-url = cfg.backup.s3.credentialsUrl;
+      } // lib.optionalAttrs (cfg.backup.s3.tokenFile != null) {
+        token-file = "/run/credentials/gate.service/backup-s3-token";
+      } // lib.optionalAttrs (cfg.backup.s3.encryptionKeyFile != null) {
+        encryption-key-file = "/run/credentials/gate.service/backup-s3-enc-key";
+      } // lib.optionalAttrs (cfg.backup.s3.retentionCount != null) {
+        retention-count = cfg.backup.s3.retentionCount;
+      };
+    } // lib.optionalAttrs (cfg.backup.intervalSecs != null) {
+      interval-secs = cfg.backup.intervalSecs;
     };
   } // lib.optionalAttrs (cfg.tlsCertFile != null && cfg.tlsKeyFile != null) {
     tls = {
@@ -89,7 +100,8 @@ let
     ) cfg.revocationWebhooks)
     ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.accessKeyFile != null) "backup-s3-access-key:${cfg.backup.s3.accessKeyFile}"
     ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.secretKeyFile != null) "backup-s3-secret-key:${cfg.backup.s3.secretKeyFile}"
-    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.tokenFile != null) "backup-s3-token:${cfg.backup.s3.tokenFile}";
+    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.tokenFile != null) "backup-s3-token:${cfg.backup.s3.tokenFile}"
+    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.encryptionKeyFile != null) "backup-s3-enc-key:${cfg.backup.s3.encryptionKeyFile}";
 
   gateAdminWrapper = pkgs.writeShellScriptBin "gate-admin" ''
     exec /run/current-system/sw/bin/systemd-run \
@@ -164,6 +176,12 @@ in
       description = "Runtime path to HS512 secret file (not in /nix/store).";
     };
 
+    verifyMldsa65PubkeyFiles = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Additional ML-DSA-65 public key files published in PQ JWKS for zero-downtime rotation.";
+    };
+
     tlsCertFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -230,7 +248,7 @@ in
       };
       loginUrl = lib.mkOption {
         type = lib.types.str;
-        default = "/ui/login";
+        default = if cfg.kanidm.enable && cfg.kanidm.enableUi then "/ui/login" else "/portal";
         description = "Redirect target for unauthenticated HTML requests to /api/v1/auth/forward.";
       };
       adminGroup = lib.mkOption {
@@ -269,52 +287,69 @@ in
       description = "Downstream revocation webhook receivers notified on token revocation.";
     };
 
-    backup.s3 = {
-      enable = lib.mkEnableOption "generic S3-compatible backup uploads for gate";
-      endpoint = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "S3-compatible endpoint URL.";
-      };
-      bucket = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Target S3 bucket name.";
-      };
-      prefix = lib.mkOption {
-        type = lib.types.str;
-        default = "gate";
-        description = "Optional key prefix inside the bucket.";
-      };
-      region = lib.mkOption {
-        type = lib.types.str;
-        default = "us-east-1";
-        description = "S3 SigV4 region.";
-      };
-      forcePathStyle = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Use path-style S3 URLs.";
-      };
-      accessKeyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+    backup = {
+      intervalSecs = lib.mkOption {
+        type = lib.types.nullOr lib.types.int;
         default = null;
-        description = "Runtime path to static S3 access key file (not in /nix/store).";
+        description = "Optional scheduled SQLite-to-S3 backup interval in seconds.";
       };
-      secretKeyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Runtime path to static S3 secret key file (not in /nix/store).";
-      };
-      credentialsUrl = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Optional ephemeral S3 credential exchange URL.";
-      };
-      tokenFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = "Runtime path to Bearer token file for credentialsUrl (not in /nix/store).";
+      s3 = {
+        enable = lib.mkEnableOption "generic S3-compatible backup uploads for gate";
+        endpoint = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          description = "S3-compatible endpoint URL.";
+        };
+        bucket = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          description = "Target S3 bucket name.";
+        };
+        prefix = lib.mkOption {
+          type = lib.types.str;
+          default = "gate";
+          description = "Optional key prefix inside the bucket.";
+        };
+        region = lib.mkOption {
+          type = lib.types.str;
+          default = "us-east-1";
+          description = "S3 SigV4 region.";
+        };
+        forcePathStyle = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Use path-style S3 URLs.";
+        };
+        accessKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path to static S3 access key file (not in /nix/store).";
+        };
+        secretKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path to static S3 secret key file (not in /nix/store).";
+        };
+        credentialsUrl = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional ephemeral S3 credential exchange URL.";
+        };
+        tokenFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path to Bearer token file for credentialsUrl (not in /nix/store).";
+        };
+        encryptionKeyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional runtime path to 32-byte AES-256-GCM key file for client-side backup encryption (not in /nix/store).";
+        };
+        retentionCount = lib.mkOption {
+          type = lib.types.nullOr lib.types.int;
+          default = null;
+          description = "Optional maximum number of backups to retain under the prefix.";
+        };
       };
     };
 
@@ -342,6 +377,7 @@ in
         (notInStore "backup.s3.accessKeyFile" cfg.backup.s3.accessKeyFile)
         (notInStore "backup.s3.secretKeyFile" cfg.backup.s3.secretKeyFile)
         (notInStore "backup.s3.tokenFile" cfg.backup.s3.tokenFile)
+        (notInStore "backup.s3.encryptionKeyFile" cfg.backup.s3.encryptionKeyFile)
       ] ++ lib.concatLists (lib.imap0 (i: wh: [
         (notInStore "revocationWebhooks[${toString i}].secretFile" wh.secretFile)
         (notInStore "revocationWebhooks[${toString i}].bearerTokenFile" wh.bearerTokenFile)

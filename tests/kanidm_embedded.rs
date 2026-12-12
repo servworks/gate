@@ -86,7 +86,7 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
     assert_eq!(ready.status(), StatusCode::OK);
     let ready_body: Value = ready.json().await.unwrap();
     assert_eq!(ready_body["status"], "ready");
-    assert_eq!(ready_body["kanidm"], "ok");
+    assert_eq!(ready_body["checks"]["kanidm"], "ok");
 
     // 2. /status proxies transparently to embedded kanidmd_core.
     let status = client.get(format!("{base}/status")).send().await.unwrap();

@@ -21,3 +21,6 @@ pub mod jwks;
 
 #[cfg(feature = "client")]
 pub mod revocation;
+
+#[cfg(feature = "s3")]
+pub mod s3;

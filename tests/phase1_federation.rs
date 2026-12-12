@@ -405,6 +405,7 @@ async fn s3_backup_upload_supports_static_and_ephemeral_credentials() {
         secret_key_file: Some(sk_path),
         credentials_url: None,
         token_file: None,
+        ..Default::default()
     };
     upload_backup_file(&static_cfg, &backup_file, "snap-1.json")
         .await
@@ -420,6 +421,7 @@ async fn s3_backup_upload_supports_static_and_ephemeral_credentials() {
         secret_key_file: None,
         credentials_url: Some(format!("http://{addr}/api/v1/auth/s3-credentials")),
         token_file: Some(tok_path),
+        ..Default::default()
     };
     upload_backup_file(&eph_cfg, &backup_file, "snap-2.json")
         .await
@@ -436,4 +438,131 @@ async fn s3_backup_upload_supports_static_and_ephemeral_credentials() {
     assert!(entries[1].1.contains("Credential=SILT_EPHEMERAL_KEY/"));
     assert_eq!(entries[1].2.as_deref(), Some("ephemeral-sess-tok"));
     assert_eq!(entries[1].3, b"{\"backup\":true}");
+}
+
+#[tokio::test]
+async fn portal_revoke_all_readyz_and_metrics_proxy_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk_b64, _pk_b64) = gate::server::token::generate_mldsa65_keypair_b64();
+    let key_path = dir.path().join("mldsa65.key");
+    std::fs::write(&key_path, format!("{sk_b64}\n")).unwrap();
+
+    let cfg: gate::server::config::Config = toml::from_str(&format!(
+        r#"
+listen = "127.0.0.1:0"
+origin = "https://auth.test"
+domain = "auth.test"
+
+[database]
+url = "sqlite://{}/gate.db"
+
+[auth.token]
+mldsa65-secret-file = "{}"
+issuer = "https://auth.test/"
+audience = "gate"
+"#,
+        dir.path().display(),
+        key_path.display()
+    ))
+    .unwrap();
+    let state = gate::server::AppState::initialize(cfg).await.unwrap();
+    let verifier = state.token_verifier.as_ref().unwrap();
+    let (tok1, c1, _) = verifier
+        .issue(
+            "alice".into(),
+            std::time::Duration::from_secs(600),
+            vec!["gate".into()],
+            gate::server::token::ServworksClaims::default(),
+            None,
+        )
+        .unwrap();
+    let (_tok2, c2, _) = verifier
+        .issue(
+            "alice".into(),
+            std::time::Duration::from_secs(600),
+            vec!["gate".into()],
+            gate::server::token::ServworksClaims::default(),
+            None,
+        )
+        .unwrap();
+    gate::server::db::tokens::insert(
+        &state.db,
+        &c1.jti,
+        "t1",
+        "alice",
+        "ML-DSA-65",
+        &["gate".into()],
+        c1.exp as i64,
+    )
+    .await
+    .unwrap();
+    gate::server::db::tokens::insert(
+        &state.db,
+        &c2.jti,
+        "t2",
+        "alice",
+        "ML-DSA-65",
+        &["gate".into()],
+        c2.exp as i64,
+    )
+    .await
+    .unwrap();
+
+    let router = gate::server::serve::build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let portal = client
+        .get(format!("http://{addr}/portal"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(portal.status(), reqwest::StatusCode::OK);
+    assert!(portal.headers().contains_key("traceparent"));
+
+    let readyz: serde_json::Value = client
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readyz["status"], "ready");
+    assert_eq!(readyz["checks"]["database"], "ok");
+    assert!(readyz["version"].as_str().is_some_and(|v| !v.is_empty()));
+
+    let direct_metrics = client
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_metrics.status(), reqwest::StatusCode::OK);
+
+    let proxied_metrics = client
+        .get(format!("http://{addr}/metrics"))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxied_metrics.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let rev_all: serde_json::Value = client
+        .post(format!("http://{addr}/api/v1/tokens/revoke-all"))
+        .bearer_auth(&tok1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_all["revoked_count"], 2);
 }

@@ -28,7 +28,11 @@ threads = 4
 # Master Servworks PQ JWS signing authority
 [auth.token]
 mldsa65-secret-file = "/run/credentials/gate.service/token-mldsa65"
+# verify-mldsa65-pubkey-files = ["/etc/gate/previous-mldsa65.pub"]
 # hs512-secret-file = "/run/credentials/gate.service/token-hs512"
+# jwks-url = "https://auth.servworks.dev/.well-known/servworks-pq-jwks.json"
+# revocations-url = "https://auth.servworks.dev/api/v1/revocations"
+# revocations-bearer-token-file = "/run/credentials/gate.service/revocations-token"
 issuer = "https://auth.servworks.dev/"
 audience = "gate"
 require-registered-jti = false
@@ -46,13 +50,28 @@ max-ttl = "30d"
 # Built-in Caddy/Nginx/Traefik forward-auth endpoint (GET /api/v1/auth/forward)
 [forward-auth]
 # proxy-secret-file = "/run/credentials/gate.service/forward-proxy-secret"
-login-url = "/ui/login"
+login-url = "/portal"
 admin-group = "servworks_admins"
 
 # Optional revocation webhook fan-out to sibling Servworks services
 # [[revocation.webhooks]]
 # url = "https://silo.example.com/api/v1/internal/revocations"
+# secret-file = "/run/credentials/gate.service/webhook-secret"
 # bearer-token-file = "/run/credentials/gate.service/webhook-token"
+
+# Optional S3-compatible backup target (works with silo or any S3-compatible store)
+# [backup]
+# interval-secs = 86400
+# [backup.s3]
+# endpoint = "https://silo.example.com:9000"
+# bucket = "backups"
+# prefix = "gate"
+# region = "us-east-1"
+# force-path-style = true
+# credentials-url = "https://silo.example.com:9000/api/v1/auth/s3-credentials"
+# token-file = "/run/credentials/gate.service/backup-s3-token"
+# encryption-key-file = "/run/credentials/gate.service/backup-encryption-key"
+# retention-count = 7
 
 # Optional bootstrap Kanidm group -> Servworks claims policies
 [policies.servworks_admins]

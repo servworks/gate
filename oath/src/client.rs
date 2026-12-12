@@ -731,15 +731,8 @@ pub async fn run_ssh_login(
     default_namespace: &str,
     identity: Option<&Path>,
 ) -> Result<String> {
-    let key_path = match identity {
-        Some(p) => p.to_path_buf(),
-        None => default_ssh_key_path()?,
-    };
-    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
-    let public_key = fs::read_to_string(&pub_path)
-        .with_context(|| format!("reading SSH public key {}", pub_path.display()))?
-        .trim()
-        .to_owned();
+    let tmp = tempfile::tempdir()?;
+    let (sign_key_path, public_key, use_agent) = resolve_ssh_signing_identity(identity, tmp.path())?;
 
     let client = build_http_client(Duration::from_secs(30))?;
     let ch_resp = client
@@ -759,16 +752,18 @@ pub async fn run_ssh_login(
         .ok_or_else(|| anyhow!("missing challenge"))?;
     let namespace = ch_val["namespace"].as_str().unwrap_or(default_namespace);
 
-    let tmp = tempfile::tempdir()?;
     let msg_path = tmp.path().join("challenge.txt");
     fs::write(&msg_path, challenge.as_bytes())?;
-    let status = Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-f"])
-        .arg(&key_path)
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.args(["-Y", "sign"]);
+    if use_agent {
+        cmd.arg("-U");
+    }
+    cmd.arg("-f")
+        .arg(&sign_key_path)
         .args(["-n", namespace])
-        .arg(&msg_path)
-        .status()
-        .context("running ssh-keygen -Y sign")?;
+        .arg(&msg_path);
+    let status = cmd.status().context("running ssh-keygen -Y sign")?;
     if !status.success() {
         bail!("ssh-keygen -Y sign failed");
     }
@@ -791,6 +786,81 @@ pub async fn run_ssh_login(
         .as_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow!("missing token in ssh/verify response"))
+}
+
+/// Resolves signing identity path, public key line, and whether to sign via `SSH_AUTH_SOCK` (`-U`).
+pub(crate) fn resolve_ssh_signing_identity(
+    identity: Option<&Path>,
+    tmp_dir: &Path,
+) -> Result<(PathBuf, String, bool)> {
+    let agent_keys = read_ssh_agent_pubkeys();
+
+    if let Some(p) = identity {
+        let is_pub_file = p.extension().is_some_and(|e| e == "pub");
+        if is_pub_file {
+            let public_key = fs::read_to_string(p)
+                .with_context(|| format!("reading SSH public key {}", p.display()))?
+                .trim()
+                .to_owned();
+            return Ok((p.to_path_buf(), public_key, true));
+        }
+        let pub_path = PathBuf::from(format!("{}.pub", p.display()));
+        let public_key = fs::read_to_string(&pub_path)
+            .with_context(|| format!("reading SSH public key {}", pub_path.display()))?
+            .trim()
+            .to_owned();
+        if agent_has_pubkey(&agent_keys, &public_key) {
+            return Ok((pub_path, public_key, true));
+        }
+        return Ok((p.to_path_buf(), public_key, false));
+    }
+
+    if let Some(first_agent_pub) = agent_keys.first() {
+        let tmp_pub = tmp_dir.join("agent_identity.pub");
+        fs::write(&tmp_pub, format!("{first_agent_pub}\n"))?;
+        return Ok((tmp_pub, first_agent_pub.clone(), true));
+    }
+
+    let key_path = default_ssh_key_path()?;
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    let public_key = fs::read_to_string(&pub_path)
+        .with_context(|| format!("reading SSH public key {}", pub_path.display()))?
+        .trim()
+        .to_owned();
+    Ok((key_path, public_key, false))
+}
+
+fn read_ssh_agent_pubkeys() -> Vec<String> {
+    let has_sock = std::env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty());
+    if !has_sock {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("ssh-add").arg("-L").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("The agent has no identities"))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn agent_has_pubkey(agent_keys: &[String], pubkey_line: &str) -> bool {
+    let mut parts = pubkey_line.split_whitespace();
+    let Some(alg) = parts.next() else {
+        return false;
+    };
+    let Some(blob) = parts.next() else {
+        return false;
+    };
+    agent_keys.iter().any(|line| {
+        let mut ap = line.split_whitespace();
+        ap.next() == Some(alg) && ap.next() == Some(blob)
+    })
 }
 
 /// Optional RFC 8628 device-authorization login flow for headless hosts.
@@ -940,5 +1010,17 @@ mod tests {
                 .as_deref(),
             Some("tok123")
         );
+    }
+
+    #[test]
+    fn pubkey_identity_selects_agent_signing_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = dir.path().join("id_ed25519_sk.pub");
+        fs::write(&pub_path, "sk-ssh-ed25519@openssh.com AAAATEST user@host\n").unwrap();
+        let (sign_path, pubkey, use_agent) =
+            resolve_ssh_signing_identity(Some(&pub_path), dir.path()).unwrap();
+        assert_eq!(sign_path, pub_path);
+        assert_eq!(pubkey, "sk-ssh-ed25519@openssh.com AAAATEST user@host");
+        assert!(use_agent);
     }
 }

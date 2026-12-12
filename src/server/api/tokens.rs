@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use crate::server::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
+        .route("/api/v1/tokens/revoke-all", post(revoke_all_my_tokens))
         .route("/api/v1/tokens/{jti}", delete(revoke_token))
         .route("/api/v1/revocations", get(list_revocations))
 }
@@ -169,6 +170,28 @@ async fn revoke_token(
     let expires_at = existing.as_ref().map(|r| r.expires_at);
     state.dispatch_revocation_webhooks(jti, subject, expires_at);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_all_my_tokens(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Value>, ApiError> {
+    let sub = identity.require_signed_in()?.to_owned();
+    let revoked = tokens::revoke_all_for_subject(&state.db, &sub)
+        .await
+        .map_err(ApiError::Internal)?;
+    let count = revoked.len();
+    state
+        .metrics
+        .tokens_revoked_total
+        .fetch_add(count as u64, Ordering::Relaxed);
+    for (jti, expires_at) in revoked {
+        state.dispatch_revocation_webhooks(jti, Some(sub.clone()), Some(expires_at));
+    }
+    Ok(Json(json!({
+        "subject": sub,
+        "revoked_count": count,
+    })))
 }
 
 #[derive(Deserialize)]

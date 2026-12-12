@@ -1,10 +1,10 @@
 [package]
 name = "oath"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
-description = "Shared Servworks post-quantum JWS, proxy auth, login flows, PQ TLS, and CLI config library"
+description = "Shared Servworks post-quantum JWS, proxy auth, login flows, PQ TLS, S3 client, and CLI config library"
 readme = "README.md"
 
 [features]
@@ -14,7 +14,9 @@ ssh = ["flows", "dep:ssh-key"]
 http = ["dep:http"]
 tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
 client = ["dep:url", "dep:reqwest", "dep:tempfile", "dep:toml", "dep:libc", "dep:tokio"]
-full = ["flows", "ssh", "http", "tls", "client"]
+s3 = ["dep:url", "dep:reqwest", "dep:tokio", "dep:aes-gcm"]
+otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+full = ["flows", "ssh", "http", "tls", "client", "s3"]
 
 [dependencies]
 anyhow = "1"
@@ -30,17 +32,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 subtle = "2"
+tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 
+aes-gcm = { version = "0.11", optional = true }
 http = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "tls-ring", "tls-roots"], optional = true }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"], optional = true }
 tempfile = { version = "3", optional = true }
-tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt"], optional = true }
+tokio = { version = "1", features = ["fs", "net", "io-util", "sync", "time", "rt"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 toml = { version = "0.8", optional = true }
+tracing-opentelemetry = { version = "0.34", optional = true }
 url = { version = "2", features = ["serde"], optional = true }
