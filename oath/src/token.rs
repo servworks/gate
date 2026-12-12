@@ -82,17 +82,21 @@ pub struct Claims {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PqJwkEntry {
+    #[serde(default)]
     pub kid: String,
+    #[serde(default)]
     pub alg: String,
+    #[serde(alias = "x")]
     pub public_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PqJwksDocument {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    #[serde(default)]
     pub algorithms: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mldsa65_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<PqJwkEntry>,
@@ -268,10 +272,27 @@ impl TokenVerifier {
         })
     }
 
+    pub fn with_mldsa65_kid(mut self, kid: impl Into<String>) -> Self {
+        let k = kid.into();
+        if !k.trim().is_empty() {
+            self.mldsa65_kid = Some(k);
+        }
+        self
+    }
+
     pub fn set_jwks_keys(&self, keys: Vec<(String, PublicKey)>) {
         if let Ok(mut guard) = self.extra_mldsa65_pks.write() {
             *guard = keys;
         }
+    }
+
+    pub fn has_kid(&self, kid: &str) -> bool {
+        if self.mldsa65_kid.as_deref() == Some(kid) {
+            return true;
+        }
+        self.extra_mldsa65_pks
+            .read()
+            .is_ok_and(|g| g.iter().any(|(k, _)| k == kid))
     }
 
     pub fn jwks_key_count(&self) -> usize {
@@ -814,6 +835,23 @@ mod tests {
         let pq = v.verify_at(GOLDEN_MLDSA65_TOKEN, 1_800_000_000).unwrap();
         assert_eq!(pq.sub, "alice");
         assert_eq!(pq.jti, "0195f3a4-0000-7000-8000-000000000001");
+    }
+
+    #[test]
+    fn golden_v2_six_service_claims_verify() {
+        use crate::golden::{GOLDEN_V2_HS512_TOKEN, GOLDEN_V2_MLDSA65_TOKEN};
+        let v = golden_verifier();
+        for tok in [GOLDEN_V2_HS512_TOKEN, GOLDEN_V2_MLDSA65_TOKEN] {
+            let dec = v.verify_at(tok, 1_800_000_000).unwrap();
+            assert_eq!(dec.sub, "alice");
+            assert_eq!(dec.jti, "0195f3a4-0000-7000-8000-000000000002");
+            assert!(dec.servworks.bank.is_some());
+            assert!(dec.servworks.cast.as_ref().unwrap().exec);
+            assert!(dec.servworks.silo.is_some());
+            assert!(dec.servworks.veco.is_some());
+            assert!(dec.servworks.warp.is_some());
+            assert!(dec.servworks.gate.as_ref().unwrap().tokens_revoke);
+        }
     }
 
     #[test]

@@ -40,14 +40,25 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/token-exchange", post(token_exchange))
 }
 
-async fn whoami(identity: Identity) -> Result<Json<Value>, ApiError> {
+async fn whoami(
+    State(state): State<AppState>,
+    identity: Identity,
+) -> Result<Json<Value>, ApiError> {
     let sub = identity.require_signed_in()?;
+    let issuer = state
+        .config
+        .auth
+        .token
+        .as_ref()
+        .and_then(|t| t.issuer.clone())
+        .unwrap_or_else(|| state.config.origin.clone());
     Ok(Json(json!({
         "sub": sub,
         "admin": identity.admin,
         "groups": identity.groups,
         "auth_method": identity.auth_method.as_str(),
         "service": "gate",
+        "issuer": issuer,
     })))
 }
 
@@ -130,6 +141,23 @@ async fn add_ssh_key(
     let fingerprint = validated.fingerprint;
     let canonical_key = validated.public_key;
 
+    let audiences = match req.audiences {
+        Some(requested) => {
+            if !identity.admin
+                && !identity.audiences.is_empty()
+                && !requested
+                    .iter()
+                    .all(|a| identity.audiences.iter().any(|allowed| allowed == a))
+            {
+                return Err(ApiError::Forbidden(
+                    "requested SSH key audiences exceed caller audiences".into(),
+                ));
+            }
+            requested
+        }
+        None => identity.audiences.clone(),
+    };
+
     let scope = match req.claims {
         Some(requested) => {
             if !identity.admin {
@@ -147,14 +175,14 @@ async fn add_ssh_key(
             StoredScope {
                 admin: identity.admin && requested.admin,
                 groups: identity.groups.clone(),
-                audiences: req.audiences.unwrap_or_else(|| identity.audiences.clone()),
+                audiences,
                 claims: requested,
             }
         }
         None => StoredScope {
             admin: identity.admin,
             groups: identity.groups.clone(),
-            audiences: req.audiences.unwrap_or_else(|| identity.audiences.clone()),
+            audiences,
             claims: identity.claims.clone(),
         },
     };
@@ -465,11 +493,15 @@ const RFC8693_ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access
 #[serde(deny_unknown_fields)]
 struct TokenExchangeRequest {
     grant_type: String,
-    subject_token: String,
+    #[serde(default)]
+    subject_token: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     subject_token_type: Option<String>,
     audience: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    scope: Option<String>,
     #[serde(default)]
     ttl_seconds: Option<u64>,
     #[serde(default)]
@@ -478,10 +510,74 @@ struct TokenExchangeRequest {
     claims: Option<ServworksClaims>,
 }
 
+fn parse_token_exchange_body(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<TokenExchangeRequest, ApiError> {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        let mut grant_type = None;
+        let mut subject_token = None;
+        let mut subject_token_type = None;
+        let mut audience = None;
+        let mut scope = None;
+        let mut ttl_seconds = None;
+        let mut alg = None;
+        let mut claims = None;
+        for (k, v) in url::form_urlencoded::parse(body) {
+            match k.as_ref() {
+                "grant_type" => grant_type = Some(v.into_owned()),
+                "subject_token" => subject_token = Some(v.into_owned()),
+                "subject_token_type" => subject_token_type = Some(v.into_owned()),
+                "audience" => audience = Some(v.into_owned()),
+                "scope" => scope = Some(v.into_owned()),
+                "ttl_seconds" => {
+                    ttl_seconds = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| ApiError::BadRequest("invalid ttl_seconds".into()))?,
+                    );
+                }
+                "alg" => alg = Some(v.into_owned()),
+                "claims" => {
+                    claims =
+                        Some(serde_json::from_str(&v).map_err(|e| {
+                            ApiError::BadRequest(format!("invalid claims JSON: {e}"))
+                        })?);
+                }
+                other => {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown token-exchange form parameter {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(TokenExchangeRequest {
+            grant_type: grant_type
+                .ok_or_else(|| ApiError::BadRequest("missing grant_type".into()))?,
+            subject_token,
+            subject_token_type,
+            audience: audience.ok_or_else(|| ApiError::BadRequest("missing audience".into()))?,
+            scope,
+            ttl_seconds,
+            alg,
+            claims,
+        })
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid token-exchange JSON: {e}")))
+    }
+}
+
 async fn token_exchange(
     State(state): State<AppState>,
-    Json(req): Json<TokenExchangeRequest>,
+    headers: HeaderMap,
+    caller_identity: Identity,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    let req = parse_token_exchange_body(&headers, &body)?;
     if req.grant_type != RFC8693_GRANT_TYPE {
         return Err(ApiError::BadRequest(format!(
             "unsupported grant_type (expected {RFC8693_GRANT_TYPE})"
@@ -492,7 +588,15 @@ async fn token_exchange(
         return Err(ApiError::BadRequest("audience must be non-empty".into()));
     }
 
-    let subject_id = crate::server::auth::authenticate_bearer(&state, &req.subject_token).await?;
+    let subject_id = match req.subject_token.as_deref().map(str::trim) {
+        Some(tok) if !tok.is_empty() => {
+            crate::server::auth::authenticate_bearer(&state, tok).await?
+        }
+        _ => {
+            let _ = caller_identity.require_signed_in()?;
+            caller_identity
+        }
+    };
     let sub = subject_id.require_signed_in()?.to_owned();
     if !subject_id.admin
         && !subject_id.audiences.is_empty()
@@ -516,11 +620,16 @@ async fn token_exchange(
     };
 
     let now = oath::token::unix_now();
-    let max_remaining = subject_id
-        .exp
-        .map(|exp| exp.saturating_sub(now))
-        .unwrap_or(900)
-        .max(1);
+    let max_remaining = match subject_id.exp {
+        Some(exp) => {
+            let rem = exp.saturating_sub(now);
+            if rem == 0 {
+                return Err(ApiError::Unauthorized("subject token has expired".into()));
+            }
+            rem
+        }
+        None => 900,
+    };
     let requested_ttl = req.ttl_seconds.unwrap_or(600).clamp(1, 3600);
     let effective_ttl = Duration::from_secs(requested_ttl.min(max_remaining));
 

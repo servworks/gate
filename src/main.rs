@@ -131,7 +131,11 @@ async fn main() -> Result<()> {
     }
 
     let is_server = matches!(cli.command, Commands::Serve(_));
-    init_tracing(is_server && std::env::var("GATE_LOG_FORMAT").as_deref() == Ok("json"));
+    init_tracing(
+        is_server
+            && oath::observability::resolve_log_format("GATE")
+                == oath::observability::LogFormat::Json,
+    );
 
     match cli.command {
         Commands::Serve(args) => serve::run(cli.config, args).await,

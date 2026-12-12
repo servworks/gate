@@ -209,12 +209,12 @@ pub async fn resolve_for_groups(
     pool: &DbPool,
     groups: &[String],
 ) -> Result<(bool, Vec<String>, ServworksClaims)> {
-    let all = list(pool).await?;
+    let unique: BTreeSet<&str> = groups.iter().map(String::as_str).collect();
     let mut admin = false;
     let mut audiences = BTreeSet::new();
     let mut claims = ServworksClaims::default();
-    for policy in all {
-        if groups.iter().any(|g| g == &policy.group_name) {
+    for group_name in unique {
+        if let Some(policy) = get(pool, group_name).await? {
             admin |= policy.admin || policy.claims.admin;
             for aud in policy.audiences {
                 audiences.insert(aud);

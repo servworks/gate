@@ -32,6 +32,53 @@ pub struct S3BackupConfig {
     pub token_file: Option<PathBuf>,
 }
 
+impl S3BackupConfig {
+    pub fn validate(&self) -> Result<()> {
+        let parsed = url::Url::parse(self.endpoint.trim())
+            .with_context(|| format!("invalid [backup.s3] endpoint {:?}", self.endpoint))?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https"),
+            "[backup.s3] endpoint must use http or https scheme"
+        );
+        ensure!(
+            !self.bucket.trim().is_empty(),
+            "[backup.s3] bucket must not be empty"
+        );
+        let has_static = self.access_key_file.is_some() && self.secret_key_file.is_some();
+        let has_ephemeral = self.credentials_url.is_some() && self.token_file.is_some();
+        ensure!(
+            has_static || has_ephemeral,
+            "[backup.s3] requires access-key-file + secret-key-file or credentials-url + token-file"
+        );
+        Ok(())
+    }
+}
+
+fn encode_s3_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Parses an optional `s3://bucket/key` target override.
+pub fn parse_s3_url(s3_url: &str) -> Result<(String, String)> {
+    let rest = s3_url
+        .strip_prefix("s3://")
+        .ok_or_else(|| anyhow!("--s3-url must start with s3://"))?;
+    let (bucket, key) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("--s3-url must have format s3://<bucket>/<key>"))?;
+    ensure!(!bucket.is_empty() && !key.is_empty(), "invalid --s3-url");
+    Ok((bucket.to_owned(), key.to_owned()))
+}
+
 fn default_s3_region() -> String {
     "us-east-1".into()
 }
@@ -78,15 +125,21 @@ pub async fn upload_backup_file(
         Some(p) => format!("{}:{p}", parsed_ep.host_str().unwrap_or("")),
         None => parsed_ep.host_str().unwrap_or("").to_owned(),
     };
+    let encoded_key = encode_s3_path(&key);
+    let encoded_bucket = encode_s3_path(&cfg.bucket);
     let canonical_uri = if cfg.force_path_style {
-        format!("/{}/{}", cfg.bucket, key)
+        format!("/{encoded_bucket}/{encoded_key}")
     } else {
-        format!("/{key}")
+        format!("/{encoded_key}")
     };
     let target_url = if cfg.force_path_style {
-        format!("{endpoint}/{}/{key}", cfg.bucket)
+        format!("{endpoint}/{encoded_bucket}/{encoded_key}")
     } else {
-        format!("{}://{}.{host}/{key}", parsed_ep.scheme(), cfg.bucket)
+        format!(
+            "{}://{}.{host}/{encoded_key}",
+            parsed_ep.scheme(),
+            cfg.bucket
+        )
     };
     let signed_host = if cfg.force_path_style {
         host

@@ -44,6 +44,30 @@ let
     } // lib.optionalAttrs (cfg.forwardAuth.proxySecretFile != null) {
       proxy-secret-file = "/run/credentials/gate.service/forward-proxy-secret";
     };
+  } // lib.optionalAttrs (cfg.revocationWebhooks != [ ]) {
+    revocation.webhooks = lib.imap0 (i: wh: {
+      url = wh.url;
+    } // lib.optionalAttrs (wh.secretFile != null) {
+      secret-file = "/run/credentials/gate.service/revocation-wh-${toString i}-secret";
+    } // lib.optionalAttrs (wh.bearerTokenFile != null) {
+      bearer-token-file = "/run/credentials/gate.service/revocation-wh-${toString i}-bearer";
+    }) cfg.revocationWebhooks;
+  } // lib.optionalAttrs cfg.backup.s3.enable {
+    backup.s3 = {
+      endpoint = cfg.backup.s3.endpoint;
+      bucket = cfg.backup.s3.bucket;
+      prefix = cfg.backup.s3.prefix;
+      region = cfg.backup.s3.region;
+      force-path-style = cfg.backup.s3.forcePathStyle;
+    } // lib.optionalAttrs (cfg.backup.s3.accessKeyFile != null) {
+      access-key-file = "/run/credentials/gate.service/backup-s3-access-key";
+    } // lib.optionalAttrs (cfg.backup.s3.secretKeyFile != null) {
+      secret-key-file = "/run/credentials/gate.service/backup-s3-secret-key";
+    } // lib.optionalAttrs (cfg.backup.s3.credentialsUrl != null) {
+      credentials-url = cfg.backup.s3.credentialsUrl;
+    } // lib.optionalAttrs (cfg.backup.s3.tokenFile != null) {
+      token-file = "/run/credentials/gate.service/backup-s3-token";
+    };
   } // lib.optionalAttrs (cfg.tlsCertFile != null && cfg.tlsKeyFile != null) {
     tls = {
       cert-file = "/run/credentials/gate.service/tls-cert";
@@ -58,7 +82,14 @@ let
     ++ lib.optional (cfg.hs512SecretFile != null) "token-hs512:${cfg.hs512SecretFile}"
     ++ lib.optional (cfg.forwardAuth.proxySecretFile != null) "forward-proxy-secret:${cfg.forwardAuth.proxySecretFile}"
     ++ lib.optional (cfg.tlsCertFile != null) "tls-cert:${cfg.tlsCertFile}"
-    ++ lib.optional (cfg.tlsKeyFile != null) "tls-key:${cfg.tlsKeyFile}";
+    ++ lib.optional (cfg.tlsKeyFile != null) "tls-key:${cfg.tlsKeyFile}"
+    ++ lib.concatLists (lib.imap0 (i: wh:
+      lib.optional (wh.secretFile != null) "revocation-wh-${toString i}-secret:${wh.secretFile}"
+      ++ lib.optional (wh.bearerTokenFile != null) "revocation-wh-${toString i}-bearer:${wh.bearerTokenFile}"
+    ) cfg.revocationWebhooks)
+    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.accessKeyFile != null) "backup-s3-access-key:${cfg.backup.s3.accessKeyFile}"
+    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.secretKeyFile != null) "backup-s3-secret-key:${cfg.backup.s3.secretKeyFile}"
+    ++ lib.optional (cfg.backup.s3.enable && cfg.backup.s3.tokenFile != null) "backup-s3-token:${cfg.backup.s3.tokenFile}";
 
   gateAdminWrapper = pkgs.writeShellScriptBin "gate-admin" ''
     exec /run/current-system/sw/bin/systemd-run \
@@ -209,6 +240,84 @@ in
       };
     };
 
+    logFormat = lib.mkOption {
+      type = lib.types.enum [ "pretty" "json" ];
+      default = "pretty";
+      description = "Structured log format for Gate (sets GATE_LOG_FORMAT).";
+    };
+
+    revocationWebhooks = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          url = lib.mkOption {
+            type = lib.types.str;
+            description = "Revocation webhook receiver URL (e.g. https://svc/api/v1/internal/revocations).";
+          };
+          secretFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Runtime path to HMAC-SHA256 signing secret file (X-Oath-Signature-256).";
+          };
+          bearerTokenFile = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional runtime path to Bearer token file for webhook delivery.";
+          };
+        };
+      });
+      default = [ ];
+      description = "Downstream revocation webhook receivers notified on token revocation.";
+    };
+
+    backup.s3 = {
+      enable = lib.mkEnableOption "generic S3-compatible backup uploads for gate";
+      endpoint = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "S3-compatible endpoint URL.";
+      };
+      bucket = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Target S3 bucket name.";
+      };
+      prefix = lib.mkOption {
+        type = lib.types.str;
+        default = "gate";
+        description = "Optional key prefix inside the bucket.";
+      };
+      region = lib.mkOption {
+        type = lib.types.str;
+        default = "us-east-1";
+        description = "S3 SigV4 region.";
+      };
+      forcePathStyle = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Use path-style S3 URLs.";
+      };
+      accessKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Runtime path to static S3 access key file (not in /nix/store).";
+      };
+      secretKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Runtime path to static S3 secret key file (not in /nix/store).";
+      };
+      credentialsUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional ephemeral S3 credential exchange URL.";
+      };
+      tokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Runtime path to Bearer token file for credentialsUrl (not in /nix/store).";
+      };
+    };
+
     settings = lib.mkOption {
       type = tomlFormat.type;
       default = { };
@@ -230,7 +339,13 @@ in
         (notInStore "forwardAuth.proxySecretFile" cfg.forwardAuth.proxySecretFile)
         (notInStore "tlsCertFile" cfg.tlsCertFile)
         (notInStore "tlsKeyFile" cfg.tlsKeyFile)
-      ];
+        (notInStore "backup.s3.accessKeyFile" cfg.backup.s3.accessKeyFile)
+        (notInStore "backup.s3.secretKeyFile" cfg.backup.s3.secretKeyFile)
+        (notInStore "backup.s3.tokenFile" cfg.backup.s3.tokenFile)
+      ] ++ lib.concatLists (lib.imap0 (i: wh: [
+        (notInStore "revocationWebhooks[${toString i}].secretFile" wh.secretFile)
+        (notInStore "revocationWebhooks[${toString i}].bearerTokenFile" wh.bearerTokenFile)
+      ]) cfg.revocationWebhooks);
 
     users.users.gate = {
       isSystemUser = true;
@@ -246,6 +361,9 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
+      environment = {
+        GATE_LOG_FORMAT = cfg.logFormat;
+      };
       serviceConfig = {
         User = "gate";
         Group = "gate";

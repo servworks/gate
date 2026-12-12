@@ -262,7 +262,7 @@ async fn jwks_token_exchange_subset_enforcement_and_signed_revocation() {
         ServerProfile::new("http://127.0.0.1:8080".parse().unwrap(), None, false).unwrap();
     assert!(profile.issuer.is_none());
 
-    // 6. Healthz and loopback metrics contract.
+    // 6. Healthz, /health alias, whoami issuer, form-encoded token exchange, and loopback metrics.
     let hz: Value = http
         .get(format!("{base}/healthz"))
         .send()
@@ -274,6 +274,51 @@ async fn jwks_token_exchange_subset_enforcement_and_signed_revocation() {
     assert_eq!(hz["status"], "ok");
     assert_eq!(hz["service"], "gate");
     assert!(hz["version"].as_str().is_some_and(|v| !v.is_empty()));
+
+    let h_alias = http.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h_alias.status(), StatusCode::OK);
+
+    let who: Value = http
+        .get(format!("{base}/api/v1/auth/whoami"))
+        .bearer_auth(&alice_jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["issuer"], "https://auth.servworks.dev/");
+
+    // Form-encoded RFC 8693 token exchange works cleanly.
+    let form_ex = http
+        .post(format!("{base}/api/v1/auth/token-exchange"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", alice_jwt.as_str()),
+            ("audience", "silo"),
+            ("ttl_seconds", "120"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form_ex.status(), StatusCode::OK);
+
+    // Non-admin caller cannot register SSH key with escalated audience.
+    let escalated_ssh = http
+        .post(format!("{base}/api/v1/auth/ssh-keys"))
+        .bearer_auth(&alice_jwt)
+        .json(&serde_json::json!({
+            "name": "esc-key",
+            "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@local",
+            "audiences": ["warp"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escalated_ssh.status(), StatusCode::FORBIDDEN);
 
     let m_resp = http.get(format!("{base}/metrics")).send().await.unwrap();
     assert_eq!(m_resp.status(), StatusCode::OK);

@@ -92,6 +92,14 @@ pub enum PolicyAdminCommand {
 pub enum DbAdminCommand {
     /// Apply embedded SQL schema migrations
     Migrate,
+    /// Back up SQLite hub database to a local file (and optionally upload to [backup.s3])
+    Backup {
+        out: PathBuf,
+        #[arg(long)]
+        s3_key: Option<String>,
+        #[arg(long)]
+        s3_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -107,6 +115,8 @@ pub enum KanidmAdminCommand {
         out: PathBuf,
         #[arg(long)]
         s3_key: Option<String>,
+        #[arg(long)]
+        s3_url: Option<String>,
     },
     /// Restore embedded Kanidm database from a backup file
     Restore { input: PathBuf },
@@ -283,14 +293,38 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 }
             }
         }
-        AdminCommand::Db {
-            command: DbAdminCommand::Migrate,
-        } => {
-            let db = DbPool::connect(&cfg.database.url).await?;
-            db.migrate().await?;
-            eprintln!("Database migrations applied");
-            Ok(())
-        }
+        AdminCommand::Db { command } => match command {
+            DbAdminCommand::Migrate => {
+                let db = DbPool::connect(&cfg.database.url).await?;
+                db.migrate().await?;
+                eprintln!("Database migrations applied");
+                Ok(())
+            }
+            DbAdminCommand::Backup {
+                out,
+                s3_key,
+                s3_url,
+            } => {
+                let sqlite_path = cfg
+                    .database
+                    .url
+                    .strip_prefix("sqlite://")
+                    .ok_or_else(|| anyhow!("db backup only supports sqlite:// database URLs"))?
+                    .split('?')
+                    .next()
+                    .unwrap_or_default();
+                if let Some(parent) = out.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(sqlite_path, &out).with_context(|| {
+                    format!("copying sqlite db {sqlite_path} to {}", out.display())
+                })?;
+                maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
+                Ok(())
+            }
+        },
         AdminCommand::Kanidm { command } => {
             let dummy_tls = kanidmd_core::config::TlsConfiguration {
                 chain: PathBuf::from("/dev/null"),
@@ -308,17 +342,13 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 KanidmAdminCommand::Vacuum => {
                     kanidmd_core::vacuum_server_core(&kcfg);
                 }
-                KanidmAdminCommand::Backup { out, s3_key } => {
+                KanidmAdminCommand::Backup {
+                    out,
+                    s3_key,
+                    s3_url,
+                } => {
                     kanidmd_core::backup_server_core(&kcfg, Some(&out));
-                    if let Some(key) = s3_key {
-                        let s3 = cfg
-                            .backup
-                            .s3
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("[backup.s3] is not configured"))?;
-                        let url = crate::server::backup::upload_backup_file(s3, &out, &key).await?;
-                        eprintln!("Uploaded backup to {url}");
-                    }
+                    maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
                 }
                 KanidmAdminCommand::Restore { input } => {
                     kanidmd_core::restore_server_core(&kcfg, &input).await;
@@ -344,6 +374,33 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
             Ok(())
         }
     }
+}
+
+async fn maybe_upload_backup(
+    cfg: &Config,
+    out: &std::path::Path,
+    s3_key: Option<&str>,
+    s3_url: Option<&str>,
+) -> Result<()> {
+    if s3_key.is_none() && s3_url.is_none() {
+        return Ok(());
+    }
+    let mut s3 = cfg
+        .backup
+        .s3
+        .clone()
+        .ok_or_else(|| anyhow!("[backup.s3] is not configured"))?;
+    let key = if let Some(u) = s3_url {
+        let (bucket, parsed_key) = crate::server::backup::parse_s3_url(u)?;
+        s3.bucket = bucket;
+        s3.prefix.clear();
+        parsed_key
+    } else {
+        s3_key.unwrap().to_owned()
+    };
+    let url = crate::server::backup::upload_backup_file(&s3, out, &key).await?;
+    eprintln!("Uploaded backup to {url}");
+    Ok(())
 }
 
 async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<String> {

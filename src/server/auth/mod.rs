@@ -176,7 +176,7 @@ impl FromRequestParts<AppState> for Identity {
                 }
                 Err(jwt_err) => {
                     if let Some(ref kanidm) = state.kanidm
-                        && let Some(kid) = kanidm.introspect_headers(&parts.headers).await
+                        && let Some(kid) = kanidm.introspect_bearer_only(&parts.headers).await
                     {
                         let id = identity_from_groups(
                             state,
@@ -232,7 +232,7 @@ impl FromRequestParts<AppState> for Identity {
 
         // 3. Embedded Kanidm browser session cookie.
         if let Some(ref kanidm) = state.kanidm
-            && let Some(kid) = kanidm.introspect_headers(&parts.headers).await
+            && let Some(kid) = kanidm.introspect_cookie_only(&parts.headers).await
         {
             let id =
                 identity_from_groups(state, kid.sub, kid.groups, false, AuthMethod::Kanidm).await?;

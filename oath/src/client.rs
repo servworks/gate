@@ -202,6 +202,40 @@ impl OathSessionStore {
         );
         save_toml_atomic_0600(path, &store)
     }
+
+    /// Saves a JWT into the default `$XDG_CONFIG_HOME/oath/sessions.toml`, extracting `exp`/`sub` automatically.
+    pub fn save_default_jwt(issuer_url: &str, token: &str) -> Result<()> {
+        let path = Self::default_path()?;
+        let (exp, sub) = decode_jwt_exp_sub(token);
+        Self::save_session(
+            &path,
+            issuer_url.trim_end_matches('/'),
+            token.to_owned(),
+            exp,
+            sub,
+        )
+    }
+}
+
+fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
+    let Some(payload_b64) = token.split('.').nth(1) else {
+        return (unix_now().saturating_add(86_400), None);
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return (unix_now().saturating_add(86_400), None);
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return (unix_now().saturating_add(86_400), None);
+    };
+    let exp = val
+        .get("exp")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| unix_now().saturating_add(86_400));
+    let sub = val
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    (exp, sub)
 }
 
 /// RFC 8693 token-exchange client with in-memory TTL caching (refreshes at 80% TTL).
@@ -209,6 +243,8 @@ pub struct TokenExchanger {
     exchange_url: String,
     subject_token: String,
     audience: String,
+    scope: Option<String>,
+    claims: Option<crate::claims::ServworksClaims>,
     ttl_seconds: Option<u64>,
     client: Client,
     cached: RwLock<Option<(String, u64)>>,
@@ -225,10 +261,22 @@ impl TokenExchanger {
             exchange_url: exchange_url.into(),
             subject_token: subject_token.into(),
             audience: audience.into(),
+            scope: None,
+            claims: None,
             ttl_seconds,
             client: build_http_client(Duration::from_secs(15))?,
             cached: RwLock::new(None),
         })
+    }
+
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    pub fn with_claims(mut self, claims: crate::claims::ServworksClaims) -> Self {
+        self.claims = Some(claims);
+        self
     }
 
     pub async fn get_token(&self) -> Result<String> {
@@ -246,6 +294,12 @@ impl TokenExchanger {
         });
         if let Some(ttl) = self.ttl_seconds {
             body["ttl_seconds"] = json!(ttl);
+        }
+        if let Some(ref scope) = self.scope {
+            body["scope"] = json!(scope);
+        }
+        if let Some(ref claims) = self.claims {
+            body["claims"] = serde_json::to_value(claims)?;
         }
         let resp = self
             .client
@@ -737,6 +791,84 @@ pub async fn run_ssh_login(
         .as_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow!("missing token in ssh/verify response"))
+}
+
+/// Optional RFC 8628 device-authorization login flow for headless hosts.
+pub async fn run_device_login(
+    device_authorization_url: &Url,
+    token_url: &Url,
+    client_id: &str,
+    scope: Option<&str>,
+) -> Result<String> {
+    let client = build_http_client(Duration::from_secs(30))?;
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("client_id", client_id);
+    if let Some(s) = scope {
+        ser.append_pair("scope", s);
+    }
+    let start_body = ser.finish();
+    let start_resp = client
+        .post(device_authorization_url.clone())
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(start_body)
+        .send()
+        .await?;
+    let start: Value = parse_json_response(start_resp).await?;
+    let device_code = start["device_code"]
+        .as_str()
+        .ok_or_else(|| anyhow!("device authorization response missing device_code"))?
+        .to_owned();
+    let user_code = start["user_code"].as_str().unwrap_or("");
+    let verify_uri = start["verification_uri_complete"]
+        .as_str()
+        .or_else(|| start["verification_uri"].as_str())
+        .unwrap_or("");
+    let interval_secs = start["interval"].as_u64().unwrap_or(5).max(1);
+    let expires_in = start["expires_in"].as_u64().unwrap_or(300).clamp(30, 1800);
+    eprintln!("Open {verify_uri} and enter code: {user_code}");
+
+    let deadline = unix_now().saturating_add(expires_in);
+    let mut poll_secs = interval_secs;
+    while unix_now() < deadline {
+        tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+        let poll_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+            .append_pair("device_code", device_code.as_str())
+            .append_pair("client_id", client_id)
+            .finish();
+        let resp = client
+            .post(token_url.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(poll_body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if status.is_success()
+            && let Some(tok) = val["access_token"]
+                .as_str()
+                .or_else(|| val["token"].as_str())
+        {
+            return Ok(tok.to_owned());
+        }
+        match val["error"].as_str().unwrap_or("") {
+            "authorization_pending" => continue,
+            "slow_down" => {
+                poll_secs = poll_secs.saturating_add(5);
+                continue;
+            }
+            "expired_token" => bail!("device authorization expired"),
+            "access_denied" => bail!("device authorization denied"),
+            other => bail!("device token polling failed (HTTP {status}, error={other:?})"),
+        }
+    }
+    bail!("timed out waiting for device authorization")
 }
 
 pub fn default_ssh_key_path() -> Result<PathBuf> {

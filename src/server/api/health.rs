@@ -13,6 +13,7 @@ use crate::server::{AppState, api::ApiError, auth::Identity};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/health", get(healthz))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
@@ -65,7 +66,8 @@ async fn metrics(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     identity: Identity,
 ) -> Result<Response, ApiError> {
-    let is_loopback = peer.is_none_or(|Extension(ConnectInfo(addr))| addr.ip().is_loopback());
+    let is_loopback =
+        peer.is_some_and(|Extension(ConnectInfo(addr))| addr.ip().to_canonical().is_loopback());
     if !is_loopback && !identity.admin {
         return Err(ApiError::Forbidden(
             "metrics endpoint requires loopback peer or admin identity".into(),

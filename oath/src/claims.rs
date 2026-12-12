@@ -33,12 +33,18 @@ fn has_glob_meta(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
 }
 
-fn pattern_covered_by(holder_pat: &str, req_pat: &str, literal_slash: bool) -> bool {
+pub fn pattern_covered_by(holder_pat: &str, req_pat: &str, literal_slash: bool) -> bool {
     if holder_pat == req_pat {
         return true;
     }
     if holder_pat == "*" {
         return !literal_slash || !req_pat.contains('/');
+    }
+    if let Some(prefix) = holder_pat.strip_suffix('*')
+        && !has_glob_meta(prefix)
+        && let Some(rest) = req_pat.strip_prefix(prefix)
+    {
+        return !literal_slash || !rest.contains('/');
     }
     if has_glob_meta(req_pat) {
         return false;
@@ -92,6 +98,12 @@ pub struct BankAccess {
 }
 
 impl BankAccess {
+    pub fn is_empty(&self) -> bool {
+        self.caches
+            .values()
+            .all(|p| !p.read && !p.write && !p.admin)
+    }
+
     pub fn merge_or(&mut self, other: &Self) {
         for (pat, perm) in &other.caches {
             self.caches.entry(pat.clone()).or_default().merge_or(perm);
@@ -186,6 +198,14 @@ pub struct CastAccess {
 }
 
 impl CastAccess {
+    pub fn is_empty(&self) -> bool {
+        !self.exec
+            && self
+                .repos
+                .values()
+                .all(|p| !p.read && !p.trigger && !p.control && !p.register && !p.exec && !p.admin)
+    }
+
     pub fn merge_or(&mut self, other: &Self) {
         self.exec |= other.exec;
         for (pat, perm) in &other.repos {
@@ -300,6 +320,18 @@ pub struct SiloAccess {
 }
 
 impl SiloAccess {
+    pub fn is_empty(&self) -> bool {
+        !self.create_bucket
+            && self
+                .buckets
+                .values()
+                .all(|p| !p.read && !p.write && !p.delete && !p.admin)
+            && self
+                .prefixes
+                .values()
+                .all(|p| !p.read && !p.write && !p.delete)
+    }
+
     pub fn merge_or(&mut self, other: &Self) {
         self.create_bucket |= other.create_bucket;
         for (pat, perm) in &other.buckets {
@@ -308,6 +340,29 @@ impl SiloAccess {
         for (pat, perm) in &other.prefixes {
             self.prefixes.entry(pat.clone()).or_default().merge_or(perm);
         }
+    }
+
+    pub fn bucket_permissions(&self, bucket: &str) -> SiloBucketPermissions {
+        let mut bucket_perm = SiloBucketPermissions::default();
+        for (pat, p) in &self.buckets {
+            if glob_matches_literal_slash(pat, bucket) {
+                bucket_perm.merge_or(p);
+            }
+        }
+        bucket_perm
+    }
+
+    pub fn prefix_permissions(&self, bucket: &str, key: &str) -> SiloPrefixPermissions {
+        let mut prefix_perm = SiloPrefixPermissions::default();
+        for (pat, p) in &self.prefixes {
+            let Some((bucket_pat, key_pat)) = pat.split_once('/') else {
+                continue;
+            };
+            if glob_matches_literal_slash(bucket_pat, bucket) && glob_matches(key_pat, key) {
+                prefix_perm.merge_or(p);
+            }
+        }
+        prefix_perm
     }
 
     pub fn allows(
@@ -320,17 +375,12 @@ impl SiloAccess {
         if top_admin {
             return true;
         }
-        let mut bucket_perm = SiloBucketPermissions::default();
-        for (pat, p) in &self.buckets {
-            if glob_matches_literal_slash(pat, bucket) {
-                bucket_perm.merge_or(p);
-            }
-        }
-        if bucket_perm.admin {
-            return true;
-        }
         if perm == SiloPermission::CreateBucket {
             return self.create_bucket;
+        }
+        let bucket_perm = self.bucket_permissions(bucket);
+        if bucket_perm.admin {
+            return true;
         }
         let bucket_ok = match perm {
             SiloPermission::Read => bucket_perm.read,
@@ -342,22 +392,24 @@ impl SiloAccess {
         if bucket_ok {
             return true;
         }
-        if let Some(obj_key) = key {
-            let full = format!("{bucket}/{obj_key}");
-            let mut prefix_perm = SiloPrefixPermissions::default();
-            for (pat, p) in &self.prefixes {
-                if glob_matches(pat, &full) {
-                    prefix_perm.merge_or(p);
+        match key {
+            Some(obj_key) => {
+                let prefix_perm = self.prefix_permissions(bucket, obj_key);
+                match perm {
+                    SiloPermission::Read => prefix_perm.read,
+                    SiloPermission::Write => prefix_perm.write,
+                    SiloPermission::Delete => prefix_perm.delete,
+                    SiloPermission::Admin | SiloPermission::CreateBucket => false,
                 }
             }
-            return match perm {
-                SiloPermission::Read => prefix_perm.read,
-                SiloPermission::Write => prefix_perm.write,
-                SiloPermission::Delete => prefix_perm.delete,
-                SiloPermission::Admin | SiloPermission::CreateBucket => false,
-            };
+            None if perm == SiloPermission::Read => self.prefixes.iter().any(|(pat, p)| {
+                p.read
+                    && pat
+                        .split_once('/')
+                        .is_some_and(|(bp, _)| glob_matches_literal_slash(bp, bucket))
+            }),
+            None => false,
         }
-        false
     }
 
     pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
@@ -416,6 +468,10 @@ pub struct VecoAccess {
 }
 
 impl VecoAccess {
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty() && self.repos.values().all(|p| !p.read && !p.write && !p.admin)
+    }
+
     pub fn merge_or(&mut self, other: &Self) {
         let mut set: BTreeSet<String> = self.scopes.iter().cloned().collect();
         for s in &other.scopes {
@@ -472,6 +528,14 @@ pub struct WarpAccess {
 }
 
 impl WarpAccess {
+    pub fn is_empty(&self) -> bool {
+        self.orgs.values().all(|p| !p.read && !p.write && !p.admin)
+            && self
+                .networks
+                .values()
+                .all(|p| !p.read && !p.write && !p.admin)
+    }
+
     pub fn merge_or(&mut self, other: &Self) {
         for (pat, perm) in &other.orgs {
             self.orgs.entry(pat.clone()).or_default().merge_or(perm);
@@ -679,6 +743,7 @@ impl ServworksClaims {
             return false;
         }
         if let Some(ref req_bank) = requested.bank
+            && !req_bank.is_empty()
             && !self
                 .bank
                 .as_ref()
@@ -687,6 +752,7 @@ impl ServworksClaims {
             return false;
         }
         if let Some(ref req_cast) = requested.cast
+            && !req_cast.is_empty()
             && !self
                 .cast
                 .as_ref()
@@ -695,6 +761,7 @@ impl ServworksClaims {
             return false;
         }
         if let Some(ref req_silo) = requested.silo
+            && !req_silo.is_empty()
             && !self
                 .silo
                 .as_ref()
@@ -703,6 +770,7 @@ impl ServworksClaims {
             return false;
         }
         if let Some(ref req_veco) = requested.veco
+            && !req_veco.is_empty()
             && !self
                 .veco
                 .as_ref()
@@ -711,6 +779,7 @@ impl ServworksClaims {
             return false;
         }
         if let Some(ref req_warp) = requested.warp
+            && !req_warp.is_empty()
             && !self
                 .warp
                 .as_ref()
@@ -729,6 +798,109 @@ impl ServworksClaims {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silo_create_bucket_not_implied_by_bucket_admin() {
+        let mut silo = SiloAccess::default();
+        silo.buckets.insert(
+            "logs".into(),
+            SiloBucketPermissions {
+                read: true,
+                write: true,
+                delete: true,
+                admin: true,
+            },
+        );
+        assert!(silo.allows(false, "logs", Some("a"), SiloPermission::Admin));
+        assert!(!silo.allows(false, "logs", None, SiloPermission::CreateBucket));
+        assert!(silo.allows(true, "logs", None, SiloPermission::CreateBucket));
+        silo.create_bucket = true;
+        assert!(silo.allows(false, "new-bucket", None, SiloPermission::CreateBucket));
+    }
+
+    #[test]
+    fn silo_prefix_enforces_bucket_slash_boundary_and_listing() {
+        let mut silo = SiloAccess::default();
+        silo.prefixes.insert(
+            "prod*/artifacts/*".into(),
+            SiloPrefixPermissions {
+                read: true,
+                write: true,
+                delete: false,
+            },
+        );
+        assert!(silo.allows(
+            false,
+            "prod-eu",
+            Some("artifacts/a.tar"),
+            SiloPermission::Read
+        ));
+        assert!(silo.allows(false, "prod-eu", None, SiloPermission::Read));
+        assert!(!silo.allows(false, "prod-eu", None, SiloPermission::Write));
+        assert!(!silo.allows(
+            false,
+            "other",
+            Some("prod-eu/artifacts/a.tar"),
+            SiloPermission::Read
+        ));
+    }
+
+    #[test]
+    fn pattern_subsumption_and_empty_service_claims_work() {
+        assert!(pattern_covered_by("prod-*", "prod-eu*", true));
+        assert!(!pattern_covered_by("prod-*", "prod-eu/sub*", true));
+        assert!(pattern_covered_by("org/*", "org/team/*", false));
+
+        let holder = ServworksClaims {
+            silo: Some(SiloAccess {
+                create_bucket: false,
+                buckets: BTreeMap::from([(
+                    "prod-*".into(),
+                    SiloBucketPermissions {
+                        read: true,
+                        write: true,
+                        delete: false,
+                        admin: false,
+                    },
+                )]),
+                prefixes: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        let valid_child = ServworksClaims {
+            bank: Some(BankAccess::default()),
+            silo: Some(SiloAccess {
+                create_bucket: false,
+                buckets: BTreeMap::from([(
+                    "prod-eu*".into(),
+                    SiloBucketPermissions {
+                        read: true,
+                        write: false,
+                        delete: false,
+                        admin: false,
+                    },
+                )]),
+                prefixes: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(holder.is_subset_of(false, &valid_child));
+
+        let escalated = ServworksClaims {
+            cast: Some(CastAccess {
+                exec: true,
+                repos: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(!holder.is_subset_of(false, &escalated));
+        assert!(holder.is_subset_of(true, &escalated));
     }
 }
 

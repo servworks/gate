@@ -1,6 +1,7 @@
 pub mod claims;
 pub mod config;
 pub mod golden;
+pub mod observability;
 pub mod token;
 
 #[cfg(feature = "flows")]

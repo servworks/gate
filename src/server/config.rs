@@ -235,6 +235,9 @@ impl Config {
                 "[kanidm] internal-bind must be a loopback address"
             );
         }
+        if let Some(ref s3) = self.backup.s3 {
+            s3.validate()?;
+        }
         Ok(())
     }
 
@@ -258,14 +261,10 @@ impl Config {
         let Some(ref path) = self.forward_auth.proxy_secret_file else {
             return Ok(None);
         };
-        let s = std::fs::read_to_string(path)
-            .with_context(|| format!("reading forward-auth secret {}", path.display()))?;
-        let trimmed = s.trim().to_owned();
-        ensure!(
-            !trimmed.is_empty(),
-            "forward-auth proxy-secret-file must not be empty"
-        );
-        Ok(Some(Zeroizing::new(trimmed)))
+        Ok(Some(oath::config::load_secret_file(
+            path,
+            "forward-auth proxy-secret-file",
+        )?))
     }
 }
 

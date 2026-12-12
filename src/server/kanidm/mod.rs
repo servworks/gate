@@ -195,6 +195,42 @@ impl EmbeddedKanidm {
         }
     }
 
+    /// Validates an incoming Kanidm Bearer token ONLY (never forwards Cookie) via embedded `/v1/self`.
+    pub async fn introspect_bearer_only(&self, headers: &HeaderMap) -> Option<KanidmIdentity> {
+        let auth = headers.get(axum::http::header::AUTHORIZATION)?;
+        let url = self.base_url.join("v1/self").ok()?;
+        let resp = self
+            .client
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, auth.as_bytes())
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        parse_kanidm_entry(&val, &self.domain)
+    }
+
+    /// Validates an incoming Kanidm browser session cookie ONLY via embedded `/v1/self`.
+    pub async fn introspect_cookie_only(&self, headers: &HeaderMap) -> Option<KanidmIdentity> {
+        let cookie = headers.get(axum::http::header::COOKIE)?;
+        let url = self.base_url.join("v1/self").ok()?;
+        let resp = self
+            .client
+            .get(url)
+            .header(reqwest::header::COOKIE, cookie.as_bytes())
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        parse_kanidm_entry(&val, &self.domain)
+    }
+
     /// Validates an incoming Kanidm Bearer token or browser session cookie via embedded `/v1/self`.
     pub async fn introspect_headers(&self, headers: &HeaderMap) -> Option<KanidmIdentity> {
         let has_cookie = headers.contains_key(axum::http::header::COOKIE);

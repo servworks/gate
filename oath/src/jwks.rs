@@ -1,15 +1,19 @@
 //! Dynamic PQ JWKS discovery and background key rotation for `TokenVerifier`.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fips204::ml_dsa_65::PublicKey;
 use reqwest::Client;
 
 use crate::client::build_http_client;
-use crate::token::{PqJwksDocument, TokenVerifier, mldsa65_kid, parse_mldsa65_pubkey_bytes};
+use crate::token::{
+    Claims, PqJwksDocument, TokenVerifier, mldsa65_kid, parse_mldsa65_pubkey_bytes,
+};
 
-/// Fetches a Servworks PQ JWKS document from `url`.
+/// Fetches a Servworks PQ JWKS or standard RFC 7517 JWKS document from `url`.
 pub async fn fetch_pq_jwks(client: &Client, url: &str) -> Result<PqJwksDocument> {
     let resp = client
         .get(url)
@@ -26,7 +30,7 @@ pub async fn fetch_pq_jwks(client: &Client, url: &str) -> Result<PqJwksDocument>
         .with_context(|| format!("decoding PQ JWKS from {url}"))
 }
 
-/// Parses all ML-DSA-65 verification keys from a [`PqJwksDocument`].
+/// Extracts all ML-DSA-65 verification keys from either a Servworks PQ JWKS or RFC 7517 JWKS document.
 pub fn extract_mldsa65_keys(doc: &PqJwksDocument) -> Result<Vec<(String, PublicKey)>> {
     let mut keys: Vec<(String, PublicKey)> = Vec::new();
     for entry in &doc.keys {
@@ -54,6 +58,70 @@ pub fn extract_mldsa65_keys(doc: &PqJwksDocument) -> Result<Vec<(String, PublicK
         }
     }
     Ok(keys)
+}
+
+/// Extracts the optional unverified `kid` header from a compact JWS.
+pub fn peek_jws_kid(token: &str) -> Option<String> {
+    let header_b64 = token.split('.').next()?;
+    let bytes = URL_SAFE_NO_PAD.decode(header_b64).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("kid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Rate-limited dynamic JWKS cache supporting stale-while-revalidate and forced refresh on unknown `kid`.
+#[derive(Clone)]
+pub struct JwksCache {
+    verifier: TokenVerifier,
+    jwks_url: String,
+    client: Client,
+    min_forced_refresh: Duration,
+    last_forced: Arc<Mutex<Option<Instant>>>,
+}
+
+impl JwksCache {
+    pub fn new(verifier: TokenVerifier, jwks_url: impl Into<String>) -> Result<Self> {
+        Ok(Self {
+            verifier,
+            jwks_url: jwks_url.into(),
+            client: build_http_client(Duration::from_secs(10))?,
+            min_forced_refresh: Duration::from_secs(15),
+            last_forced: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn with_min_forced_refresh(mut self, cooldown: Duration) -> Self {
+        self.min_forced_refresh = cooldown;
+        self
+    }
+
+    pub async fn refresh(&self) -> Result<usize> {
+        self.verifier
+            .refresh_jwks(&self.client, &self.jwks_url)
+            .await
+    }
+
+    /// Verifies `token`, triggering a rate-limited forced JWKS refresh if `token` carries an unknown `kid`.
+    pub async fn verify(&self, token: &str) -> Result<Claims> {
+        if let Some(kid) = peek_jws_kid(token)
+            && !self.verifier.has_kid(&kid)
+        {
+            let should_refresh = {
+                let mut guard = self.last_forced.lock().unwrap_or_else(|e| e.into_inner());
+                let due = guard.is_none_or(|t| t.elapsed() >= self.min_forced_refresh);
+                if due {
+                    *guard = Some(Instant::now());
+                }
+                due
+            };
+            if should_refresh {
+                let _ = self.refresh().await;
+            }
+        }
+        self.verifier.verify(token)
+    }
 }
 
 impl TokenVerifier {
@@ -165,6 +233,23 @@ mod tests {
 
         assert_eq!(verifier.verify(&tok1).unwrap().sub, "alice");
         assert_eq!(verifier.verify(&tok2).unwrap().sub, "bob");
+    }
+
+    #[test]
+    fn rfc7517_jwks_format_with_x_field_parses() {
+        let (_sk_b64, pk_b64) = generate_mldsa65_keypair_b64();
+        let raw = serde_json::json!({
+            "keys": [{
+                "kty": "AKP",
+                "kid": "rot-1",
+                "alg": "ML-DSA-65",
+                "x": pk_b64,
+            }]
+        });
+        let doc: PqJwksDocument = serde_json::from_value(raw).unwrap();
+        let keys = extract_mldsa65_keys(&doc).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, "rot-1");
     }
 
     fn b64url_encode_pk(pk: &PublicKey) -> String {
