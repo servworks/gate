@@ -1,4 +1,8 @@
-use std::{net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::{IpNet, Ipv4Net};
@@ -8,6 +12,38 @@ use zeroize::Zeroizing;
 use crate::token::{
     TokenAlg, TokenVerifier, load_hmac_key_file, load_mldsa65_pubkey_file, load_mldsa65_secret_file,
 };
+
+/// Resolves a secret/credential file path, falling back to `$CREDENTIALS_DIRECTORY/<name>`
+/// when running under systemd `LoadCredential` and the literal path does not exist.
+pub fn resolve_credential_path(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    if let Some(cred_dir) = std::env::var_os("CREDENTIALS_DIRECTORY")
+        && !cred_dir.is_empty()
+        && let Some(file_name) = path.file_name()
+    {
+        let candidate = PathBuf::from(cred_dir).join(file_name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Reads and trims a non-empty secret from a file, honoring `$CREDENTIALS_DIRECTORY`.
+pub fn load_secret_file(path: &Path, label: &str) -> Result<Zeroizing<String>> {
+    let resolved = resolve_credential_path(path);
+    let raw = std::fs::read_to_string(&resolved)
+        .with_context(|| format!("reading {label} {}", resolved.display()))?;
+    let trimmed = raw.trim().to_owned();
+    ensure!(
+        !trimmed.is_empty(),
+        "{label} {} is empty",
+        resolved.display()
+    );
+    Ok(Zeroizing::new(trimmed))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -20,15 +56,17 @@ pub struct TlsConfig {
 
 impl TlsConfig {
     pub fn validate(&self) -> Result<()> {
+        let cert = resolve_credential_path(&self.cert_file);
+        let key = resolve_credential_path(&self.key_file);
         ensure!(
-            self.cert_file.exists(),
+            cert.exists(),
             "[tls] cert-file does not exist: {}",
-            self.cert_file.display()
+            cert.display()
         );
         ensure!(
-            self.key_file.exists(),
+            key.exists(),
             "[tls] key-file does not exist: {}",
-            self.key_file.display()
+            key.display()
         );
         Ok(())
     }
@@ -56,6 +94,14 @@ pub struct TokenAuthConfig {
     pub mldsa65_pubkey_file: Option<PathBuf>,
     #[serde(default, alias = "hs256_secret_file")]
     pub hs256_secret_file: Option<PathBuf>,
+    #[serde(default, alias = "jwks_url")]
+    pub jwks_url: Option<String>,
+    #[serde(default = "default_jwks_refresh_secs", alias = "jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    #[serde(default, alias = "revocations_url")]
+    pub revocations_url: Option<String>,
+    #[serde(default, alias = "revocation_webhook_secret_file")]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
@@ -76,12 +122,37 @@ pub struct TokenAuthConfig {
     pub max_ttl: Duration,
 }
 
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
 fn default_token_ttl() -> Duration {
     Duration::from_secs(3600)
 }
 
 fn default_max_token_ttl() -> Duration {
     Duration::from_secs(30 * 86400)
+}
+
+impl Default for TokenAuthConfig {
+    fn default() -> Self {
+        Self {
+            default_alg: None,
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            require_registered_jti: false,
+            default_ttl: default_token_ttl(),
+            max_ttl: default_max_token_ttl(),
+        }
+    }
 }
 
 impl TokenAuthConfig {
@@ -94,27 +165,38 @@ impl TokenAuthConfig {
             self.hs512_secret_file.is_some()
                 || self.mldsa65_secret_file.is_some()
                 || self.mldsa65_pubkey_file.is_some()
-                || self.hs256_secret_file.is_some(),
-            "[auth.token] requires at least one key file"
+                || self.hs256_secret_file.is_some()
+                || self
+                    .jwks_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty()),
+            "[auth.token] requires at least one key file or jwks-url"
         );
         Ok(())
     }
 
+    pub fn load_revocation_webhook_secret(&self) -> Result<Option<Zeroizing<String>>> {
+        match self.revocation_webhook_secret_file.as_deref() {
+            Some(p) => Ok(Some(load_secret_file(p, "revocation-webhook-secret-file")?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn load_verifier(&self) -> Result<TokenVerifier> {
         let hs512 = match self.hs512_secret_file.as_deref() {
-            Some(p) => Some(load_hmac_key_file(p, 64)?),
+            Some(p) => Some(load_hmac_key_file(&resolve_credential_path(p), 64)?),
             None => None,
         };
         let mldsa65_sk = match self.mldsa65_secret_file.as_deref() {
-            Some(p) => Some(load_mldsa65_secret_file(p)?),
+            Some(p) => Some(load_mldsa65_secret_file(&resolve_credential_path(p))?),
             None => None,
         };
         let mldsa65_pk = match self.mldsa65_pubkey_file.as_deref() {
-            Some(p) => Some(load_mldsa65_pubkey_file(p)?),
+            Some(p) => Some(load_mldsa65_pubkey_file(&resolve_credential_path(p))?),
             None => None,
         };
         let hs256 = match self.hs256_secret_file.as_deref() {
-            Some(p) => Some(load_hmac_key_file(p, 32)?),
+            Some(p) => Some(load_hmac_key_file(&resolve_credential_path(p), 32)?),
             None => None,
         };
         let verifier = TokenVerifier::from_materials(
@@ -126,9 +208,13 @@ impl TokenAuthConfig {
             self.audience.clone(),
         )?
         .with_default_alg(self.default_alg);
+        let has_jwks = self
+            .jwks_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
         ensure!(
-            verifier.has_any_verifier(),
-            "[auth.token] configured without any valid signing/verifying key"
+            verifier.has_any_verifier() || has_jwks,
+            "[auth.token] configured without any valid signing/verifying key or jwks-url"
         );
         Ok(verifier)
     }
@@ -195,17 +281,7 @@ impl ProxyAuthConfig {
             trusted_nets.push(parse_ip_or_cidr(entry)?);
         }
         let proxy_secret = match self.proxy_secret_file.as_deref() {
-            Some(p) => {
-                let s = std::fs::read_to_string(p)
-                    .with_context(|| format!("reading proxy-secret-file {}", p.display()))?;
-                let trimmed = s.trim().to_owned();
-                ensure!(
-                    !trimmed.is_empty(),
-                    "proxy-secret-file {} is empty",
-                    p.display()
-                );
-                Some(Zeroizing::new(trimmed))
-            }
+            Some(p) => Some(load_secret_file(p, "proxy-secret-file")?),
             None => None,
         };
         Ok(LoadedProxyAuth {

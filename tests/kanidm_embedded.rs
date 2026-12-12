@@ -49,21 +49,17 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
         },
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
-                default_alg: None,
-                hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
-                mldsa65_pubkey_file: None,
-                hs256_secret_file: None,
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("gate".into()),
-                require_registered_jti: false,
-                default_ttl: Duration::from_secs(3600),
                 max_ttl: Duration::from_secs(86400),
+                ..TokenAuthConfig::default()
             }),
             proxy: None,
         },
         forward_auth: ForwardAuthConfig::default(),
         revocation: RevocationConfig::default(),
+        backup: Default::default(),
         policies: BTreeMap::new(),
     };
 

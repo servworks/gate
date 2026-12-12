@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api;
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod db;
 pub mod kanidm;
@@ -68,6 +69,7 @@ impl Metrics {
 pub struct LoadedWebhook {
     pub url: String,
     pub bearer_token: Option<Zeroizing<String>>,
+    pub secret: Option<Zeroizing<String>>,
 }
 
 #[derive(Clone)]
@@ -113,15 +115,23 @@ impl AppState {
         let mut webhooks = Vec::with_capacity(config.revocation.webhooks.len());
         for wh in &config.revocation.webhooks {
             let bearer_token = match wh.bearer_token_file.as_deref() {
-                Some(path) => {
-                    let s = std::fs::read_to_string(path)?;
-                    Some(Zeroizing::new(s.trim().to_owned()))
-                }
+                Some(path) => Some(oath::config::load_secret_file(
+                    path,
+                    "revocation webhook bearer_token_file",
+                )?),
+                None => None,
+            };
+            let secret = match wh.secret_file.as_deref() {
+                Some(path) => Some(oath::config::load_secret_file(
+                    path,
+                    "revocation webhook secret_file",
+                )?),
                 None => None,
             };
             webhooks.push(LoadedWebhook {
                 url: wh.url.clone(),
                 bearer_token,
+                secret,
             });
         }
 
@@ -151,23 +161,82 @@ impl AppState {
         })
     }
 
-    pub fn dispatch_revocation_webhooks(&self, jti: String) {
+    pub fn dispatch_revocation_webhooks(
+        &self,
+        jti: String,
+        subject: Option<String>,
+        expires_at: Option<i64>,
+    ) {
         if self.webhooks.is_empty() {
             return;
         }
         let webhooks = Arc::clone(&self.webhooks);
         let client = self.webhook_client.clone();
         tokio::spawn(async move {
-            let payload = serde_json::json!({ "jti": jti, "revoked": true });
-            for wh in webhooks.iter() {
-                let mut req = client.post(&wh.url).json(&payload);
-                if let Some(ref tok) = wh.bearer_token {
-                    req = req.bearer_auth(tok.as_str());
+            deliver_revocation_webhooks(&client, &webhooks, jti, subject, expires_at).await;
+        });
+    }
+}
+
+pub async fn deliver_revocation_webhooks(
+    client: &reqwest::Client,
+    webhooks: &[LoadedWebhook],
+    jti: String,
+    subject: Option<String>,
+    expires_at: Option<i64>,
+) {
+    let payload = oath::token::RevocationWebhookPayload {
+        jti,
+        subject,
+        expires_at,
+        revoked: true,
+    };
+    let Ok(body) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let backoffs = [
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(3),
+    ];
+    for wh in webhooks {
+        let sig = wh
+            .secret
+            .as_ref()
+            .and_then(|s| oath::token::sign_revocation_webhook(s.as_bytes(), &body).ok());
+        for attempt in 0..=backoffs.len() {
+            let mut req = client
+                .post(&wh.url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if let Some(ref tok) = wh.bearer_token {
+                req = req.bearer_auth(tok.as_str());
+            }
+            if let Some(ref sig_hdr) = sig {
+                req = req.header(oath::token::REVOCATION_SIGNATURE_HEADER, sig_hdr);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => break,
+                Ok(resp) => {
+                    tracing::warn!(
+                        url = %wh.url,
+                        status = %resp.status(),
+                        attempt,
+                        "revocation webhook returned non-success status"
+                    );
                 }
-                if let Err(err) = req.send().await {
-                    tracing::warn!(url = %wh.url, error = %err, "revocation webhook delivery failed");
+                Err(err) => {
+                    tracing::warn!(
+                        url = %wh.url,
+                        error = %err,
+                        attempt,
+                        "revocation webhook delivery failed"
+                    );
                 }
             }
-        });
+            if let Some(&delay) = backoffs.get(attempt) {
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 }

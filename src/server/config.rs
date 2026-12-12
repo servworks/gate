@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub use crate::server::backup::S3BackupConfig;
 pub use oath::config::{
     AuthConfig, LoadedProxyAuth, ProxyAuthConfig, TlsConfig, TokenAuthConfig, parse_ip_or_cidr,
 };
@@ -35,6 +36,8 @@ pub struct Config {
     pub forward_auth: ForwardAuthConfig,
     #[serde(default)]
     pub revocation: RevocationConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
     #[serde(default)]
     pub policies: BTreeMap<String, StaticPolicyConfig>,
 }
@@ -170,6 +173,15 @@ pub struct RevocationWebhookConfig {
     pub url: String,
     #[serde(default, alias = "bearer_token_file")]
     pub bearer_token_file: Option<PathBuf>,
+    #[serde(default, alias = "secret_file")]
+    pub secret_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub s3: Option<S3BackupConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

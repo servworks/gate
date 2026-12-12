@@ -126,8 +126,54 @@ pub async fn find_by_fingerprint(pool: &DbPool, fp: &str) -> Result<Option<SshKe
 }
 
 pub async fn get_by_id(pool: &DbPool, id: &str) -> Result<Option<SshKeyRecord>> {
-    let all = list(pool, None).await?;
-    Ok(all.into_iter().find(|k| k.id == id))
+    match pool {
+        DbPool::Sqlite(conn) => {
+            let guard = conn.lock().await;
+            let row = guard
+                .query_row(
+                    "SELECT id, subject, name, public_key, fingerprint, scope_json, created_at
+                     FROM ssh_keys WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        let scope_json: String = r.get(5)?;
+                        Ok(SshKeyRecord {
+                            id: r.get(0)?,
+                            subject: r.get(1)?,
+                            name: r.get(2)?,
+                            public_key: r.get(3)?,
+                            fingerprint: r.get(4)?,
+                            scope: serde_json::from_str(&scope_json).unwrap_or_default(),
+                            created_at: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("looking up ssh key by id in SQLite")?;
+            Ok(row)
+        }
+        DbPool::Postgres(client) => {
+            let row = client
+                .query_opt(
+                    "SELECT id, subject, name, public_key, fingerprint, scope_json, created_at
+                     FROM ssh_keys WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .context("looking up ssh key by id in PostgreSQL")?;
+            Ok(row.map(|r| {
+                let scope_json: String = r.get(5);
+                SshKeyRecord {
+                    id: r.get(0),
+                    subject: r.get(1),
+                    name: r.get(2),
+                    public_key: r.get(3),
+                    fingerprint: r.get(4),
+                    scope: serde_json::from_str(&scope_json).unwrap_or_default(),
+                    created_at: r.get(6),
+                }
+            }))
+        }
+    }
 }
 
 pub async fn list(pool: &DbPool, subject_filter: Option<&str>) -> Result<Vec<SshKeyRecord>> {

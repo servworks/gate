@@ -224,8 +224,59 @@ pub async fn list(pool: &DbPool, subject_filter: Option<&str>) -> Result<Vec<Tok
 }
 
 pub async fn get(pool: &DbPool, jti: &str) -> Result<Option<TokenRecord>> {
-    let all = list(pool, None).await?;
-    Ok(all.into_iter().find(|t| t.jti == jti))
+    match pool {
+        DbPool::Sqlite(conn) => {
+            let guard = conn.lock().await;
+            let row = guard
+                .query_row(
+                    "SELECT jti, name, subject, alg, audiences_json, expires_at, revoked, revoked_at, created_at
+                     FROM tokens WHERE jti = ?1",
+                    params![jti],
+                    |r| {
+                        let aud_json: String = r.get(4)?;
+                        let revoked_i: i64 = r.get(6)?;
+                        Ok(TokenRecord {
+                            jti: r.get(0)?,
+                            name: r.get(1)?,
+                            subject: r.get(2)?,
+                            alg: r.get(3)?,
+                            audiences: serde_json::from_str(&aud_json).unwrap_or_default(),
+                            expires_at: r.get(5)?,
+                            revoked: revoked_i != 0,
+                            revoked_at: r.get(7)?,
+                            created_at: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("reading token by jti from SQLite")?;
+            Ok(row)
+        }
+        DbPool::Postgres(client) => {
+            let row = client
+                .query_opt(
+                    "SELECT jti, name, subject, alg, audiences_json, expires_at, revoked, revoked_at, created_at
+                     FROM tokens WHERE jti = $1",
+                    &[&jti],
+                )
+                .await
+                .context("reading token by jti from PostgreSQL")?;
+            Ok(row.map(|r| {
+                let aud_json: String = r.get(4);
+                TokenRecord {
+                    jti: r.get(0),
+                    name: r.get(1),
+                    subject: r.get(2),
+                    alg: r.get(3),
+                    audiences: serde_json::from_str(&aud_json).unwrap_or_default(),
+                    expires_at: r.get(5),
+                    revoked: r.get(6),
+                    revoked_at: r.get(7),
+                    created_at: r.get(8),
+                }
+            }))
+        }
+    }
 }
 
 pub async fn list_revocations(pool: &DbPool, since: Option<i64>) -> Result<Vec<RevocationEntry>> {

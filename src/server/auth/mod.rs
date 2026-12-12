@@ -46,6 +46,7 @@ pub struct Identity {
     pub audiences: Vec<String>,
     pub claims: ServworksClaims,
     pub jti: Option<String>,
+    pub exp: Option<u64>,
     pub auth_method: AuthMethod,
 }
 
@@ -58,6 +59,7 @@ impl Identity {
             audiences: Vec::new(),
             claims: ServworksClaims::default(),
             jti: None,
+            exp: None,
             auth_method: AuthMethod::Anonymous,
         }
     }
@@ -118,6 +120,7 @@ pub async fn authenticate_bearer(state: &AppState, token: &str) -> Result<Identi
         audiences,
         claims: claims.servworks,
         jti: (!claims.jti.is_empty()).then_some(claims.jti),
+        exp: Some(claims.exp),
         auth_method: AuthMethod::Jwt,
     })
 }
@@ -145,6 +148,7 @@ async fn identity_from_groups(
         audiences,
         claims,
         jti: None,
+        exp: None,
         auth_method: method,
     })
 }
@@ -194,17 +198,7 @@ impl FromRequestParts<AppState> for Identity {
             }
         }
 
-        // 2. Embedded Kanidm browser session cookie.
-        if let Some(ref kanidm) = state.kanidm
-            && let Some(kid) = kanidm.introspect_headers(&parts.headers).await
-        {
-            let id =
-                identity_from_groups(state, kid.sub, kid.groups, false, AuthMethod::Kanidm).await?;
-            state.metrics.auth_ok_total.fetch_add(1, Ordering::Relaxed);
-            return Ok(id);
-        }
-
-        // 3. Trusted reverse-proxy headers.
+        // 2. Trusted reverse-proxy headers (UNIFIED_INTERFACES §3.2 precedence).
         if let Some(ref proxy_cfg) = state.proxy_auth {
             let peer_ip = parts
                 .extensions
@@ -234,6 +228,16 @@ impl FromRequestParts<AppState> for Identity {
                     ));
                 }
             }
+        }
+
+        // 3. Embedded Kanidm browser session cookie.
+        if let Some(ref kanidm) = state.kanidm
+            && let Some(kid) = kanidm.introspect_headers(&parts.headers).await
+        {
+            let id =
+                identity_from_groups(state, kid.sub, kid.groups, false, AuthMethod::Kanidm).await?;
+            state.metrics.auth_ok_total.fetch_add(1, Ordering::Relaxed);
+            return Ok(id);
         }
 
         // 4. Anonymous.

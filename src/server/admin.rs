@@ -102,8 +102,12 @@ pub enum KanidmAdminCommand {
     Reindex,
     /// Run embedded Kanidm database vacuum
     Vacuum,
-    /// Back up embedded Kanidm database to a file
-    Backup { out: PathBuf },
+    /// Back up embedded Kanidm database to a file (and optionally upload to [backup.s3])
+    Backup {
+        out: PathBuf,
+        #[arg(long)]
+        s3_key: Option<String>,
+    },
     /// Restore embedded Kanidm database from a backup file
     Restore { input: PathBuf },
     /// Recover a built-in account (admin / idm_admin) over the live admin socket
@@ -199,7 +203,46 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
             }
             TokenAdminCommand::Revoke { jti } => {
                 let db = DbPool::connect(&cfg.database.url).await?;
+                let existing = tokens::get(&db, &jti).await?;
                 tokens::revoke(&db, &jti).await?;
+                if !cfg.revocation.webhooks.is_empty() {
+                    let mut webhooks = Vec::with_capacity(cfg.revocation.webhooks.len());
+                    for wh in &cfg.revocation.webhooks {
+                        let bearer_token = match wh.bearer_token_file.as_deref() {
+                            Some(p) => Some(oath::config::load_secret_file(
+                                p,
+                                "revocation webhook bearer_token_file",
+                            )?),
+                            None => None,
+                        };
+                        let secret = match wh.secret_file.as_deref() {
+                            Some(p) => Some(oath::config::load_secret_file(
+                                p,
+                                "revocation webhook secret_file",
+                            )?),
+                            None => None,
+                        };
+                        webhooks.push(crate::server::LoadedWebhook {
+                            url: wh.url.clone(),
+                            bearer_token,
+                            secret,
+                        });
+                    }
+                    let client = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(5))
+                        .build()?;
+                    let subject = existing.as_ref().map(|r| r.subject.clone());
+                    let expires_at = existing.as_ref().map(|r| r.expires_at);
+                    crate::server::deliver_revocation_webhooks(
+                        &client,
+                        &webhooks,
+                        jti.clone(),
+                        subject,
+                        expires_at,
+                    )
+                    .await;
+                }
                 eprintln!("Revoked token {jti}");
                 Ok(())
             }
@@ -265,8 +308,17 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 KanidmAdminCommand::Vacuum => {
                     kanidmd_core::vacuum_server_core(&kcfg);
                 }
-                KanidmAdminCommand::Backup { out } => {
+                KanidmAdminCommand::Backup { out, s3_key } => {
                     kanidmd_core::backup_server_core(&kcfg, Some(&out));
+                    if let Some(key) = s3_key {
+                        let s3 = cfg
+                            .backup
+                            .s3
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("[backup.s3] is not configured"))?;
+                        let url = crate::server::backup::upload_backup_file(s3, &out, &key).await?;
+                        eprintln!("Uploaded backup to {url}");
+                    }
                 }
                 KanidmAdminCommand::Restore { input } => {
                     kanidmd_core::restore_server_core(&kcfg, &input).await;

@@ -37,6 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/ssh/verify", post(ssh_verify))
         .route("/api/v1/auth/forward", get(forward_auth))
         .route("/api/v1/auth/token", post(mint_session_token))
+        .route("/api/v1/auth/token-exchange", post(token_exchange))
 }
 
 async fn whoami(identity: Identity) -> Result<Json<Value>, ApiError> {
@@ -137,11 +138,7 @@ async fn add_ssh_key(
                         "cannot escalate SSH key to admin".into(),
                     ));
                 }
-                if !identity
-                    .claims
-                    .gate_access()
-                    .is_subset_of(false, &requested.gate_access())
-                {
+                if !identity.claims.is_subset_of(false, &requested) {
                     return Err(ApiError::Forbidden(
                         "requested SSH key permissions exceed caller permissions".into(),
                     ));
@@ -411,11 +408,7 @@ async fn mint_session_token(
                 if requested.admin {
                     return Err(ApiError::Forbidden("cannot mint admin token".into()));
                 }
-                if !identity
-                    .claims
-                    .gate_access()
-                    .is_subset_of(false, &requested.gate_access())
-                {
+                if !identity.claims.is_subset_of(false, &requested) {
                     return Err(ApiError::Forbidden(
                         "requested permissions exceed caller permissions".into(),
                     ));
@@ -463,6 +456,112 @@ async fn mint_session_token(
     };
     let name = req.name.unwrap_or_else(|| "session-token".into());
     mint_token_response(&state, &sub, &name, scope, Some(ttl), alg).await
+}
+
+const RFC8693_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const RFC8693_ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenExchangeRequest {
+    grant_type: String,
+    subject_token: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    subject_token_type: Option<String>,
+    audience: String,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
+    claims: Option<ServworksClaims>,
+}
+
+async fn token_exchange(
+    State(state): State<AppState>,
+    Json(req): Json<TokenExchangeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if req.grant_type != RFC8693_GRANT_TYPE {
+        return Err(ApiError::BadRequest(format!(
+            "unsupported grant_type (expected {RFC8693_GRANT_TYPE})"
+        )));
+    }
+    let audience = req.audience.trim().to_owned();
+    if audience.is_empty() {
+        return Err(ApiError::BadRequest("audience must be non-empty".into()));
+    }
+
+    let subject_id = crate::server::auth::authenticate_bearer(&state, &req.subject_token).await?;
+    let sub = subject_id.require_signed_in()?.to_owned();
+    if !subject_id.admin
+        && !subject_id.audiences.is_empty()
+        && !subject_id.audiences.iter().any(|a| a == &audience)
+    {
+        return Err(ApiError::Forbidden(format!(
+            "audience {audience:?} not permitted for subject token"
+        )));
+    }
+
+    let claims = match req.claims {
+        Some(requested) => {
+            if !subject_id.claims.is_subset_of(subject_id.admin, &requested) {
+                return Err(ApiError::Forbidden(
+                    "requested exchanged claims exceed subject token permissions".into(),
+                ));
+            }
+            requested
+        }
+        None => subject_id.claims.clone(),
+    };
+
+    let now = oath::token::unix_now();
+    let max_remaining = subject_id
+        .exp
+        .map(|exp| exp.saturating_sub(now))
+        .unwrap_or(900)
+        .max(1);
+    let requested_ttl = req.ttl_seconds.unwrap_or(600).clamp(1, 3600);
+    let effective_ttl = Duration::from_secs(requested_ttl.min(max_remaining));
+
+    let alg = match req.alg.as_deref() {
+        Some(a) => Some(
+            a.parse::<TokenAlg>()
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let scope = StoredScope {
+        admin: subject_id.admin && claims.admin,
+        groups: subject_id.groups,
+        audiences: vec![audience],
+        claims,
+    };
+    let Json(mut val) = mint_token_response(
+        &state,
+        &sub,
+        "token-exchange",
+        scope,
+        Some(effective_ttl),
+        alg,
+    )
+    .await?;
+    if let Some(obj) = val.as_object_mut() {
+        let tok = obj
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        obj.insert("access_token".into(), Value::String(tok));
+        obj.insert("token_type".into(), Value::String("Bearer".into()));
+        obj.insert(
+            "issued_token_type".into(),
+            Value::String(RFC8693_ACCESS_TOKEN_TYPE.into()),
+        );
+        obj.insert("expires_in".into(), json!(effective_ttl.as_secs()));
+    }
+    Ok(Json(val))
 }
 
 async fn mint_token_response(

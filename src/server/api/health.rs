@@ -1,13 +1,15 @@
+use std::net::SocketAddr;
+
 use axum::{
-    Json, Router,
-    extract::State,
+    Extension, Json, Router,
+    extract::{ConnectInfo, State},
     http::{StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::json;
 
-use crate::server::AppState;
+use crate::server::{AppState, api::ApiError, auth::Identity};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -17,7 +19,14 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn healthz() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "status": "ok" })))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "gate",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
 }
 
 async fn readyz(State(state): State<AppState>) -> Response {
@@ -31,6 +40,7 @@ async fn readyz(State(state): State<AppState>) -> Response {
             StatusCode::OK,
             Json(json!({
                 "status": "ready",
+                "service": "gate",
                 "database": "ok",
                 "kanidm": if state.kanidm.is_some() { "ok" } else { "disabled" },
             })),
@@ -41,6 +51,7 @@ async fn readyz(State(state): State<AppState>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "status": "degraded",
+                "service": "gate",
                 "database": if db_ok { "ok" } else { "error" },
                 "kanidm": if kanidm_ok { "ok" } else { "error" },
             })),
@@ -49,10 +60,21 @@ async fn readyz(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    (
+async fn metrics(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    identity: Identity,
+) -> Result<Response, ApiError> {
+    let is_loopback = peer.is_none_or(|Extension(ConnectInfo(addr))| addr.ip().is_loopback());
+    if !is_loopback && !identity.admin {
+        return Err(ApiError::Forbidden(
+            "metrics endpoint requires loopback peer or admin identity".into(),
+        ));
+    }
+    Ok((
         StatusCode::OK,
         [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         state.metrics.render_prometheus(),
     )
+        .into_response())
 }

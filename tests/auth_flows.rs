@@ -72,16 +72,11 @@ async fn proxy_no_fallthrough_policies_forward_auth_web_login_and_webhook() {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
-                default_alg: None,
-                hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
-                mldsa65_pubkey_file: None,
-                hs256_secret_file: None,
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("gate".into()),
-                require_registered_jti: false,
-                default_ttl: Duration::from_secs(3600),
                 max_ttl: Duration::from_secs(86400),
+                ..TokenAuthConfig::default()
             }),
             proxy: Some(ProxyAuthConfig {
                 trusted_proxies: vec!["127.0.0.1".into()],
@@ -101,8 +96,10 @@ async fn proxy_no_fallthrough_policies_forward_auth_web_login_and_webhook() {
             webhooks: vec![RevocationWebhookConfig {
                 url: format!("http://{wh_addr}/hook"),
                 bearer_token_file: Some(wh_tok_path),
+                secret_file: None,
             }],
         },
+        backup: Default::default(),
         policies: BTreeMap::new(),
     };
     let state = AppState::initialize(cfg).await.unwrap();
@@ -362,21 +359,17 @@ async fn ssh_key_registration_challenge_verify_and_permission_cap() {
         kanidm: KanidmConfig::default(),
         auth: AuthConfig {
             token: Some(TokenAuthConfig {
-                default_alg: None,
-                hs512_secret_file: None,
                 mldsa65_secret_file: Some(mldsa_path),
-                mldsa65_pubkey_file: None,
-                hs256_secret_file: None,
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("gate".into()),
-                require_registered_jti: false,
-                default_ttl: Duration::from_secs(3600),
                 max_ttl: Duration::from_secs(86400),
+                ..TokenAuthConfig::default()
             }),
             proxy: None,
         },
         forward_auth: ForwardAuthConfig::default(),
         revocation: RevocationConfig::default(),
+        backup: Default::default(),
         policies: BTreeMap::new(),
     };
     let state = AppState::initialize(cfg).await.unwrap();

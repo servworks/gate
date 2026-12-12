@@ -1,7 +1,7 @@
 use std::{
     fmt,
     path::Path,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +16,7 @@ use fips204::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::{Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -81,24 +81,80 @@ pub struct Claims {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PqJwkEntry {
+    pub kid: String,
+    pub alg: String,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PqJwksDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
     pub algorithms: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mldsa65_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<PqJwkEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevocationEntry {
     pub jti: String,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
     pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevocationFeed {
+    #[serde(alias = "revocations")]
     pub revoked: Vec<RevocationEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevocationWebhookPayload {
+    pub jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default = "default_revoked_true")]
+    pub revoked: bool,
+}
+
+fn default_revoked_true() -> bool {
+    true
+}
+
+pub const REVOCATION_SIGNATURE_HEADER: &str = "x-oath-signature-256";
+
+pub fn sign_revocation_webhook(secret: &[u8], body: &[u8]) -> Result<String> {
+    let mut mac = HmacSha256::new_from_slice(secret)?;
+    mac.update(body);
+    let digest = mac.finalize().into_bytes();
+    Ok(format!("sha256={}", hex::encode(digest)))
+}
+
+pub fn verify_revocation_webhook(secret: &[u8], body: &[u8], sig_header: &str) -> bool {
+    let Some(hex_sig) = sig_header.trim().strip_prefix("sha256=") else {
+        return false;
+    };
+    let Ok(provided) = hex::decode(hex_sig) else {
+        return false;
+    };
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
+    provided.len() == expected.len() && bool::from(provided.as_slice().ct_eq(expected.as_slice()))
+}
+
+pub fn mldsa65_kid(pk: &PublicKey) -> String {
+    let digest = Sha256::digest(pk.clone().into_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..12])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +178,8 @@ pub struct TokenExchangeResponse {
 struct JwsHeader<'a> {
     typ: &'a str,
     alg: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kid: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +188,8 @@ struct RawJwsHeader {
     #[serde(default)]
     #[allow(dead_code)]
     typ: Option<String>,
+    #[serde(default)]
+    kid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +210,8 @@ pub struct TokenVerifier {
     hs512: Option<Arc<Zeroizing<Vec<u8>>>>,
     mldsa65_sk: Option<Arc<PrivateKey>>,
     mldsa65_pk: Option<Arc<PublicKey>>,
+    mldsa65_kid: Option<String>,
+    extra_mldsa65_pks: Arc<RwLock<Vec<(String, PublicKey)>>>,
     hs256: Option<Arc<Zeroizing<Vec<u8>>>>,
     pub issuer: Option<String>,
     pub audience: Option<String>,
@@ -158,10 +220,12 @@ pub struct TokenVerifier {
 
 impl fmt::Debug for TokenVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let extra_count = self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("TokenVerifier")
             .field("hs512", &self.hs512.is_some())
             .field("mldsa65_sk", &self.mldsa65_sk.is_some())
             .field("mldsa65_pk", &self.mldsa65_pk.is_some())
+            .field("extra_mldsa65_pks", &extra_count)
             .field("hs256", &self.hs256.is_some())
             .field("issuer", &self.issuer)
             .field("audience", &self.audience)
@@ -190,15 +254,28 @@ impl TokenVerifier {
             (None, Some(sk)) => Some(sk.get_public_key()),
             (None, None) => None,
         };
+        let kid = derived_pk.as_ref().map(mldsa65_kid);
         Ok(Self {
             hs512: hs512.map(|k| Arc::new(Zeroizing::new(k))),
             mldsa65_sk: mldsa65_sk.map(Arc::new),
             mldsa65_pk: derived_pk.map(Arc::new),
+            mldsa65_kid: kid,
+            extra_mldsa65_pks: Arc::new(RwLock::new(Vec::new())),
             hs256: hs256.map(|k| Arc::new(Zeroizing::new(k))),
             issuer,
             audience,
             default_alg: None,
         })
+    }
+
+    pub fn set_jwks_keys(&self, keys: Vec<(String, PublicKey)>) {
+        if let Ok(mut guard) = self.extra_mldsa65_pks.write() {
+            *guard = keys;
+        }
+    }
+
+    pub fn jwks_key_count(&self) -> usize {
+        self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn with_default_alg(mut self, alg: Option<TokenAlg>) -> Self {
@@ -207,7 +284,10 @@ impl TokenVerifier {
     }
 
     pub fn has_any_verifier(&self) -> bool {
-        self.hs512.is_some() || self.mldsa65_pk.is_some() || self.hs256.is_some()
+        self.hs512.is_some()
+            || self.mldsa65_pk.is_some()
+            || self.hs256.is_some()
+            || self.jwks_key_count() > 0
     }
 
     pub fn mldsa65_public_key_b64(&self) -> Option<String> {
@@ -218,7 +298,7 @@ impl TokenVerifier {
 
     pub fn supported_algs(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.mldsa65_pk.is_some() {
+        if self.mldsa65_pk.is_some() || self.jwks_key_count() > 0 {
             out.push("ML-DSA-65");
         }
         if self.hs512.is_some() {
@@ -231,6 +311,26 @@ impl TokenVerifier {
     }
 
     pub fn pq_jwks(&self) -> PqJwksDocument {
+        let mut keys = Vec::new();
+        if let Some(ref pk) = self.mldsa65_pk {
+            let kid = self.mldsa65_kid.clone().unwrap_or_else(|| mldsa65_kid(pk));
+            keys.push(PqJwkEntry {
+                kid,
+                alg: "ML-DSA-65".into(),
+                public_key: URL_SAFE_NO_PAD.encode((**pk).clone().into_bytes()),
+            });
+        }
+        if let Ok(extra) = self.extra_mldsa65_pks.read() {
+            for (kid, pk) in extra.iter() {
+                if !keys.iter().any(|k| k.kid == *kid) {
+                    keys.push(PqJwkEntry {
+                        kid: kid.clone(),
+                        alg: "ML-DSA-65".into(),
+                        public_key: URL_SAFE_NO_PAD.encode(pk.clone().into_bytes()),
+                    });
+                }
+            }
+        }
         PqJwksDocument {
             issuer: self.issuer.clone(),
             algorithms: self
@@ -239,6 +339,7 @@ impl TokenVerifier {
                 .map(ToOwned::to_owned)
                 .collect(),
             mldsa65_public_key: self.mldsa65_public_key_b64(),
+            keys,
         }
     }
 
@@ -297,9 +398,15 @@ impl TokenVerifier {
     }
 
     pub fn sign_claims(&self, claims: &Claims, alg: TokenAlg) -> Result<String> {
+        let kid = if alg == TokenAlg::MlDsa65 {
+            self.mldsa65_kid.as_deref()
+        } else {
+            None
+        };
         let header = JwsHeader {
             typ: "JWT",
             alg: alg.as_str(),
+            kid,
         };
         let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
         let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
@@ -384,15 +491,42 @@ impl TokenVerifier {
                 }
             }
             "ML-DSA-65" => {
-                let pk = self
-                    .mldsa65_pk
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("ML-DSA-65 verifier not configured"))?;
                 let sig_arr: [u8; SIG_LEN] = sig_bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| anyhow!("invalid ML-DSA-65 signature length"))?;
-                if !pk.verify(signing_input.as_bytes(), &sig_arr, b"") {
+                let mut candidates: Vec<PublicKey> = Vec::new();
+                if let Some(ref want_kid) = header.kid {
+                    if let Some(ref pk) = self.mldsa65_pk
+                        && self.mldsa65_kid.as_deref() == Some(want_kid.as_str())
+                    {
+                        candidates.push((**pk).clone());
+                    }
+                    if let Ok(extra) = self.extra_mldsa65_pks.read() {
+                        for (k, pk) in extra.iter() {
+                            if k == want_kid {
+                                candidates.push(pk.clone());
+                            }
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    if let Some(ref pk) = self.mldsa65_pk {
+                        candidates.push((**pk).clone());
+                    }
+                    if let Ok(extra) = self.extra_mldsa65_pks.read() {
+                        for (_, pk) in extra.iter() {
+                            candidates.push(pk.clone());
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    bail!("ML-DSA-65 verifier not configured");
+                }
+                let ok = candidates
+                    .iter()
+                    .any(|pk| pk.verify(signing_input.as_bytes(), &sig_arr, b""));
+                if !ok {
                     bail!("invalid ML-DSA-65 signature");
                 }
             }

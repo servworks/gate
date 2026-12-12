@@ -54,6 +54,8 @@ pub async fn run_login(cfg_path: &Path, args: LoginArgs) -> Result<()> {
     };
 
     let mut cfg = ClientConfig::load(cfg_path)?;
+    let issuer_key = base_url.as_str().trim_end_matches('/').to_owned();
+    let token_for_sso = token.clone();
     let profile = ServerProfile::new(base_url, token, args.insecure_http)?;
     let is_first = cfg.servers.is_empty();
     cfg.servers.insert(args.name.clone(), profile);
@@ -61,12 +63,42 @@ pub async fn run_login(cfg_path: &Path, args: LoginArgs) -> Result<()> {
         cfg.default_server = Some(args.name.clone());
     }
     cfg.save(cfg_path)?;
+    if let Some(tok) = token_for_sso
+        && crate::client::config::default_config_path().ok().as_deref() == Some(cfg_path)
+        && let Ok(store_path) = oath::client::OathSessionStore::default_path()
+    {
+        let (exp, sub) = decode_jwt_exp_sub(&tok);
+        let _ =
+            oath::client::OathSessionStore::save_session(&store_path, &issuer_key, tok, exp, sub);
+    }
     eprintln!(
         "Logged in to server '{}' ({})",
         args.name,
         cfg_path.display()
     );
     Ok(())
+}
+
+fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let Some(payload_b64) = token.split('.').nth(1) else {
+        return (oath::token::unix_now() + 86_400, None);
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return (oath::token::unix_now() + 86_400, None);
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (oath::token::unix_now() + 86_400, None);
+    };
+    let exp = val
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| oath::token::unix_now() + 86_400);
+    let sub = val
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    (exp, sub)
 }
 
 pub fn run_use(cfg_path: &Path, name: &str) -> Result<()> {

@@ -33,11 +33,9 @@ async fn pq_jwks(State(state): State<AppState>) -> Result<Json<Value>, ApiError>
         .token_verifier
         .as_ref()
         .ok_or_else(|| ApiError::NotFound("token authority not configured".into()))?;
-    Ok(Json(json!({
-        "issuer": verifier.issuer,
-        "algorithms": verifier.supported_algs(),
-        "mldsa65_public_key": verifier.mldsa65_public_key_b64(),
-    })))
+    let doc = verifier.pq_jwks();
+    let val = serde_json::to_value(&doc).map_err(|e| ApiError::Internal(e.into()))?;
+    Ok(Json(val))
 }
 
 async fn list_tokens(
@@ -147,12 +145,12 @@ async fn revoke_token(
     Path(jti): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let sub = identity.require_signed_in()?;
+    let existing = tokens::get(&state.db, &jti)
+        .await
+        .map_err(ApiError::Internal)?;
     if !identity.allows(GatePermission::TokensRevoke) {
-        let existing = tokens::get(&state.db, &jti)
-            .await
-            .map_err(ApiError::Internal)?;
         match existing {
-            Some(rec) if rec.subject == sub => {}
+            Some(ref rec) if rec.subject == sub => {}
             _ => {
                 return Err(ApiError::Forbidden(
                     "insufficient permissions to revoke token".into(),
@@ -167,7 +165,9 @@ async fn revoke_token(
         .metrics
         .tokens_revoked_total
         .fetch_add(1, Ordering::Relaxed);
-    state.dispatch_revocation_webhooks(jti);
+    let subject = existing.as_ref().map(|r| r.subject.clone());
+    let expires_at = existing.as_ref().map(|r| r.expires_at);
+    state.dispatch_revocation_webhooks(jti, subject, expires_at);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -186,5 +186,5 @@ async fn list_revocations(
     let rows = tokens::list_revocations(&state.db, q.since)
         .await
         .map_err(ApiError::Internal)?;
-    Ok(Json(json!({ "revocations": rows })))
+    Ok(Json(json!({ "revoked": rows })))
 }

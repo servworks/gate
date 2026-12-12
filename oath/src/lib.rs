@@ -14,3 +14,9 @@ pub mod tls;
 
 #[cfg(feature = "client")]
 pub mod client;
+
+#[cfg(feature = "client")]
+pub mod jwks;
+
+#[cfg(feature = "client")]
+pub mod revocation;

@@ -17,6 +17,39 @@ pub fn glob_matches(pattern: &str, value: &str) -> bool {
     Pattern::new(pattern).is_ok_and(|p| p.matches_with(value, opts))
 }
 
+pub fn glob_matches_literal_slash(pattern: &str, value: &str) -> bool {
+    if pattern == "*" {
+        return !value.contains('/');
+    }
+    let opts = MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    Pattern::new(pattern).is_ok_and(|p| p.matches_with(value, opts))
+}
+
+fn has_glob_meta(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
+}
+
+fn pattern_covered_by(holder_pat: &str, req_pat: &str, literal_slash: bool) -> bool {
+    if holder_pat == req_pat {
+        return true;
+    }
+    if holder_pat == "*" {
+        return !literal_slash || !req_pat.contains('/');
+    }
+    if has_glob_meta(req_pat) {
+        return false;
+    }
+    if literal_slash {
+        glob_matches_literal_slash(holder_pat, req_pat)
+    } else {
+        glob_matches(holder_pat, req_pat)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadWriteAdmin {
     #[serde(default)]
@@ -40,6 +73,15 @@ impl ReadWriteAdmin {
         self.read |= other.read;
         self.write |= other.write;
         self.admin |= other.admin;
+    }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        if self.admin {
+            return true;
+        }
+        (!requested.admin)
+            && (!requested.write || self.write)
+            && (!requested.read || self.read || self.write)
     }
 }
 
@@ -67,6 +109,21 @@ impl BankAccess {
             }
         }
         merged
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        requested.caches.iter().all(|(req_pat, req_perm)| {
+            let mut merged = ReadWriteAdmin::default();
+            for (pat, perm) in &self.caches {
+                if pattern_covered_by(pat, req_pat, false) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        })
     }
 }
 
@@ -106,6 +163,18 @@ impl CastRepoPermissions {
         self.exec |= other.exec;
         self.admin |= other.admin;
     }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        if self.admin {
+            return true;
+        }
+        (!requested.admin)
+            && (!requested.read || self.read)
+            && (!requested.trigger || self.trigger)
+            && (!requested.control || self.control)
+            && (!requested.register || self.register)
+            && (!requested.exec || self.exec)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +204,24 @@ impl CastAccess {
             }
         }
         merged
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        if requested.exec && !self.exec {
+            return false;
+        }
+        requested.repos.iter().all(|(req_pat, req_perm)| {
+            let mut merged = CastRepoPermissions::default();
+            for (pat, perm) in &self.repos {
+                if pattern_covered_by(pat, req_pat, false) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        })
     }
 }
 
@@ -166,6 +253,16 @@ impl SiloBucketPermissions {
         self.delete |= other.delete;
         self.admin |= other.admin;
     }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        if self.admin {
+            return true;
+        }
+        (!requested.admin)
+            && (!requested.read || self.read)
+            && (!requested.write || self.write)
+            && (!requested.delete || self.delete)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +280,12 @@ impl SiloPrefixPermissions {
         self.read |= other.read;
         self.write |= other.write;
         self.delete |= other.delete;
+    }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        (!requested.read || self.read)
+            && (!requested.write || self.write)
+            && (!requested.delete || self.delete)
     }
 }
 
@@ -217,20 +320,20 @@ impl SiloAccess {
         if top_admin {
             return true;
         }
-        if perm == SiloPermission::CreateBucket {
-            return self.create_bucket;
-        }
         let mut bucket_perm = SiloBucketPermissions::default();
         for (pat, p) in &self.buckets {
-            if glob_matches(pat, bucket) {
+            if glob_matches_literal_slash(pat, bucket) {
                 bucket_perm.merge_or(p);
             }
         }
         if bucket_perm.admin {
             return true;
         }
+        if perm == SiloPermission::CreateBucket {
+            return self.create_bucket;
+        }
         let bucket_ok = match perm {
-            SiloPermission::Read => bucket_perm.read || bucket_perm.write,
+            SiloPermission::Read => bucket_perm.read,
             SiloPermission::Write => bucket_perm.write,
             SiloPermission::Delete => bucket_perm.delete,
             SiloPermission::Admin => false,
@@ -248,13 +351,59 @@ impl SiloAccess {
                 }
             }
             return match perm {
-                SiloPermission::Read => prefix_perm.read || prefix_perm.write,
+                SiloPermission::Read => prefix_perm.read,
                 SiloPermission::Write => prefix_perm.write,
                 SiloPermission::Delete => prefix_perm.delete,
                 SiloPermission::Admin | SiloPermission::CreateBucket => false,
             };
         }
         false
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        if requested.create_bucket && !self.create_bucket {
+            return false;
+        }
+        let buckets_ok = requested.buckets.iter().all(|(req_pat, req_perm)| {
+            let mut merged = SiloBucketPermissions::default();
+            for (pat, perm) in &self.buckets {
+                if pattern_covered_by(pat, req_pat, true) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        });
+        if !buckets_ok {
+            return false;
+        }
+        requested.prefixes.iter().all(|(req_pat, req_perm)| {
+            if let Some((bucket_part, _)) = req_pat.split_once('/') {
+                let mut b_merged = SiloBucketPermissions::default();
+                for (pat, perm) in &self.buckets {
+                    if pattern_covered_by(pat, bucket_part, true) {
+                        b_merged.merge_or(perm);
+                    }
+                }
+                let as_prefix = SiloPrefixPermissions {
+                    read: b_merged.read || b_merged.admin,
+                    write: b_merged.write || b_merged.admin,
+                    delete: b_merged.delete || b_merged.admin,
+                };
+                if as_prefix.covers(req_perm) {
+                    return true;
+                }
+            }
+            let mut p_merged = SiloPrefixPermissions::default();
+            for (pat, perm) in &self.prefixes {
+                if pattern_covered_by(pat, req_pat, false) {
+                    p_merged.merge_or(perm);
+                }
+            }
+            p_merged.covers(req_perm)
+        })
     }
 }
 
@@ -289,6 +438,28 @@ impl VecoAccess {
             }
         }
         merged
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        if !requested
+            .scopes
+            .iter()
+            .all(|s| self.scopes.iter().any(|held| held == s || held == "admin"))
+        {
+            return false;
+        }
+        requested.repos.iter().all(|(req_pat, req_perm)| {
+            let mut merged = ReadWriteAdmin::default();
+            for (pat, perm) in &self.repos {
+                if pattern_covered_by(pat, req_pat, false) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        })
     }
 }
 
@@ -334,6 +505,31 @@ impl WarpAccess {
             }
         }
         merged
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        let orgs_ok = requested.orgs.iter().all(|(req_pat, req_perm)| {
+            let mut merged = ReadWriteAdmin::default();
+            for (pat, perm) in &self.orgs {
+                if pattern_covered_by(pat, req_pat, false) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        });
+        orgs_ok
+            && requested.networks.iter().all(|(req_pat, req_perm)| {
+                let mut merged = ReadWriteAdmin::default();
+                for (pat, perm) in &self.networks {
+                    if pattern_covered_by(pat, req_pat, false) {
+                        merged.merge_or(perm);
+                    }
+                }
+                merged.covers(req_perm)
+            })
     }
 }
 
@@ -472,6 +668,67 @@ impl ServworksClaims {
 
     pub fn gate_access(&self) -> GateAccess {
         self.gate.clone().unwrap_or_default()
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        let effective_admin = caller_admin || self.admin;
+        if effective_admin {
+            return true;
+        }
+        if requested.admin {
+            return false;
+        }
+        if let Some(ref req_bank) = requested.bank
+            && !self
+                .bank
+                .as_ref()
+                .is_some_and(|b| b.is_subset_of(false, req_bank))
+        {
+            return false;
+        }
+        if let Some(ref req_cast) = requested.cast
+            && !self
+                .cast
+                .as_ref()
+                .is_some_and(|c| c.is_subset_of(false, req_cast))
+        {
+            return false;
+        }
+        if let Some(ref req_silo) = requested.silo
+            && !self
+                .silo
+                .as_ref()
+                .is_some_and(|s| s.is_subset_of(false, req_silo))
+        {
+            return false;
+        }
+        if let Some(ref req_veco) = requested.veco
+            && !self
+                .veco
+                .as_ref()
+                .is_some_and(|v| v.is_subset_of(false, req_veco))
+        {
+            return false;
+        }
+        if let Some(ref req_warp) = requested.warp
+            && !self
+                .warp
+                .as_ref()
+                .is_some_and(|w| w.is_subset_of(false, req_warp))
+        {
+            return false;
+        }
+        if let Some(ref req_gate) = requested.gate
+            && !self.gate_access().is_subset_of(false, req_gate)
+        {
+            return false;
+        }
+        for (k, v) in &requested.extra {
+            if self.extra.get(k) != Some(v) {
+                return false;
+            }
+        }
+        true
     }
 }
 

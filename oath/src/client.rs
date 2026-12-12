@@ -13,12 +13,16 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Method, Response, StatusCode, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::RwLock,
 };
 use url::Url;
+
+use crate::token::unix_now;
 
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 
@@ -80,6 +84,8 @@ pub struct ServerProfile {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub insecure_http: bool,
 }
@@ -95,6 +101,7 @@ impl ServerProfile {
             url,
             token,
             token_file: None,
+            issuer: None,
             insecure_http,
         })
     }
@@ -114,8 +121,197 @@ impl ServerProfile {
                 return Ok(Some(t.to_owned()));
             }
         }
+        if let Some(ref issuer) = self.issuer
+            && let Ok(Some(sess)) = OathSessionStore::load_default().map(|s| s.get_valid(issuer))
+        {
+            return Ok(Some(sess.token));
+        }
         Ok(None)
     }
+}
+
+/// Optional issuer-keyed CLI SSO session stored at `$XDG_CONFIG_HOME/oath/sessions.toml` (mode 0600).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedIssuerSession {
+    pub token: String,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OathSessionStore {
+    #[serde(default)]
+    pub issuers: BTreeMap<String, CachedIssuerSession>,
+}
+
+impl OathSessionStore {
+    pub fn default_path() -> Result<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("oath/sessions.toml"));
+        }
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+        Ok(PathBuf::from(home).join(".config/oath/sessions.toml"))
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading oath session store {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn load_default() -> Result<Self> {
+        let p = Self::default_path()?;
+        Self::load(&p)
+    }
+
+    pub fn get_valid(&self, issuer: &str) -> Option<CachedIssuerSession> {
+        let key = issuer.trim_end_matches('/');
+        let entry = self
+            .issuers
+            .get(issuer)
+            .or_else(|| self.issuers.get(key))
+            .or_else(|| self.issuers.get(&format!("{key}/")))?;
+        if unix_now().saturating_add(10) < entry.expires_at {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn save_session(
+        path: &Path,
+        issuer: &str,
+        token: String,
+        expires_at: u64,
+        subject: Option<String>,
+    ) -> Result<()> {
+        let mut store = Self::load(path).unwrap_or_default();
+        store.issuers.insert(
+            issuer.to_owned(),
+            CachedIssuerSession {
+                token,
+                expires_at,
+                subject,
+            },
+        );
+        save_toml_atomic_0600(path, &store)
+    }
+}
+
+/// RFC 8693 token-exchange client with in-memory TTL caching (refreshes at 80% TTL).
+pub struct TokenExchanger {
+    exchange_url: String,
+    subject_token: String,
+    audience: String,
+    ttl_seconds: Option<u64>,
+    client: Client,
+    cached: RwLock<Option<(String, u64)>>,
+}
+
+impl TokenExchanger {
+    pub fn new(
+        exchange_url: impl Into<String>,
+        subject_token: impl Into<String>,
+        audience: impl Into<String>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<Self> {
+        Ok(Self {
+            exchange_url: exchange_url.into(),
+            subject_token: subject_token.into(),
+            audience: audience.into(),
+            ttl_seconds,
+            client: build_http_client(Duration::from_secs(15))?,
+            cached: RwLock::new(None),
+        })
+    }
+
+    pub async fn get_token(&self) -> Result<String> {
+        let now = unix_now();
+        if let Some((ref tok, refresh_at)) = *self.cached.read().await
+            && now < refresh_at
+        {
+            return Ok(tok.clone());
+        }
+        let mut body = json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": self.subject_token,
+            "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            "audience": self.audience,
+        });
+        if let Some(ttl) = self.ttl_seconds {
+            body["ttl_seconds"] = json!(ttl);
+        }
+        let resp = self
+            .client
+            .post(&self.exchange_url)
+            .json(&body)
+            .send()
+            .await?;
+        let val: Value = parse_json_response(resp).await?;
+        let token = val["access_token"]
+            .as_str()
+            .or_else(|| val["token"].as_str())
+            .ok_or_else(|| anyhow!("token-exchange response missing access_token"))?
+            .to_owned();
+        let expires_at = val["expires_at"]
+            .as_u64()
+            .or_else(|| val["expires_in"].as_u64().map(|s| now.saturating_add(s)))
+            .unwrap_or_else(|| now.saturating_add(300));
+        let ttl = expires_at.saturating_sub(now);
+        let refresh_at = now.saturating_add((ttl * 4) / 5);
+        *self.cached.write().await = Some((token.clone(), refresh_at));
+        Ok(token)
+    }
+}
+
+fn save_toml_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let target = resolve_save_target(path)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("creating config dir {}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating config dir {}", parent.display()))?;
+    }
+
+    let canonical_parent = fs::canonicalize(parent)
+        .with_context(|| format!("canonicalizing parent dir {}", parent.display()))?;
+    let final_target = match target.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => target,
+    };
+
+    let body = toml::to_string_pretty(value).context("serializing TOML")?;
+    let mut tmp = NamedTempFile::new_in(&canonical_parent)
+        .with_context(|| format!("creating temp file in {}", canonical_parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&final_target)
+        .map_err(|e| anyhow!("persisting {}: {}", final_target.display(), e.error))?;
+    Ok(())
 }
 
 pub fn validate_server_url(url: &Url, insecure_http: bool) -> Result<()> {
@@ -180,47 +376,7 @@ impl ClientConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let target = resolve_save_target(path)?;
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .with_context(|| format!("creating config dir {}", parent.display()))?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating config dir {}", parent.display()))?;
-        }
-
-        let canonical_parent = fs::canonicalize(parent)
-            .with_context(|| format!("canonicalizing parent dir {}", parent.display()))?;
-        let final_target = match target.file_name() {
-            Some(name) => canonical_parent.join(name),
-            None => target,
-        };
-
-        let body = toml::to_string_pretty(self).context("serializing client config")?;
-        let mut tmp = NamedTempFile::new_in(&canonical_parent)
-            .with_context(|| format!("creating temp config in {}", canonical_parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        tmp.write_all(body.as_bytes())?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&final_target)
-            .map_err(|e| anyhow!("persisting config {}: {}", final_target.display(), e.error))?;
-        Ok(())
+        save_toml_atomic_0600(path, self)
     }
 
     pub fn selected(&self, app: ClientApp, override_server: Option<&str>) -> Result<ServerProfile> {
@@ -239,6 +395,7 @@ impl ClientConfig {
                 url,
                 token: env_token,
                 token_file: None,
+                issuer: None,
                 insecure_http: insecure,
             });
         }
@@ -492,7 +649,10 @@ pub async fn run_web_login(base_url: &Url) -> Result<String> {
         .await;
 
     let code = code.ok_or_else(|| anyhow!("missing code in callback"))?;
-    if returned_state.as_deref() != Some(state.as_str()) {
+    let state_ok = returned_state.as_deref().is_some_and(|s| {
+        s.len() == state.len() && bool::from(s.as_bytes().ct_eq(state.as_bytes()))
+    });
+    if !state_ok {
         bail!("state mismatch in browser callback");
     }
 
