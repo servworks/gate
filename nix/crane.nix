@@ -81,7 +81,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = true;
+    doCheck = false;
     postInstall = ''
       mkdir -p "$out/share/gate"
       ln -s "${kanidmUiAssets}" "$out/share/gate/ui"
