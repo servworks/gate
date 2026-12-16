@@ -298,8 +298,8 @@ impl S3Client {
                 {
                     return Ok(entry.creds.clone());
                 }
-                let entry = fetch_ephemeral_credentials(&self.http, credentials_url, token_file)
-                    .await?;
+                let entry =
+                    fetch_ephemeral_credentials(&self.http, credentials_url, token_file).await?;
                 let creds = entry.creds.clone();
                 *cache.write().await = Some(entry);
                 Ok(creds)
@@ -517,7 +517,9 @@ impl S3Client {
         };
         if raw.starts_with(ENCRYPTED_MAGIC) {
             let key_path = self.config.encryption_key_file.as_ref().ok_or_else(|| {
-                anyhow!("backup object {key} is encrypted but encryption-key-file is not configured")
+                anyhow!(
+                    "backup object {key} is encrypted but encryption-key-file is not configured"
+                )
             })?;
             let enc_key = load_encryption_key_async(key_path).await?;
             let plain = decrypt_backup_payload(&enc_key, &key, &raw)?;
@@ -690,14 +692,10 @@ pub fn sign_request(
     let (amz_date, date_stamp) = format_sigv4_timestamps(now_secs);
     let payload_hash = hex::encode(Sha256::digest(body));
 
-    let mut canonical_headers = format!(
-        "host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
+    let mut canonical_headers =
+        format!("host:{host_header}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
     let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
-    let session_token = creds
-        .session_token
-        .as_ref()
-        .map(|s| s.as_str().to_owned());
+    let session_token = creds.session_token.as_ref().map(|s| s.as_str().to_owned());
     if let Some(ref st) = session_token {
         canonical_headers.push_str(&format!("x-amz-security-token:{st}\n"));
         signed_headers.push_str(";x-amz-security-token");
@@ -871,11 +869,7 @@ pub fn parse_encryption_key(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 /// Encrypts backup bytes with AES-256-GCM binding `aad_key` as associated data.
-pub fn encrypt_backup_payload(
-    key: &[u8; 32],
-    aad_key: &str,
-    plaintext: &[u8],
-) -> Result<Vec<u8>> {
+pub fn encrypt_backup_payload(key: &[u8; 32], aad_key: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
@@ -897,11 +891,7 @@ pub fn encrypt_backup_payload(
 }
 
 /// Decrypts an `OATHENC1` AES-256-GCM backup payload binding `aad_key`.
-pub fn decrypt_backup_payload(
-    key: &[u8; 32],
-    aad_key: &str,
-    ciphertext: &[u8],
-) -> Result<Vec<u8>> {
+pub fn decrypt_backup_payload(key: &[u8; 32], aad_key: &str, ciphertext: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         ciphertext.len() > ENCRYPTED_MAGIC.len() + NONCE_LEN
             && &ciphertext[..ENCRYPTED_MAGIC.len()] == ENCRYPTED_MAGIC,
@@ -1016,8 +1006,8 @@ fn parse_list_objects_v2_xml(xml: &str) -> (Vec<S3ObjectSummary>, Option<String>
         }
         rest = &after[end + "</Contents>".len()..];
     }
-    let truncated = extract_xml_tag(xml, "IsTruncated")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let truncated =
+        extract_xml_tag(xml, "IsTruncated").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let next_token = if truncated {
         extract_xml_tag(xml, "NextContinuationToken").map(|t| decode_xml_entities(&t))
     } else {

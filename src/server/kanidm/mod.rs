@@ -1,3 +1,5 @@
+pub mod browser;
+
 use std::{
     net::IpAddr,
     os::unix::fs::PermissionsExt,
@@ -68,11 +70,7 @@ impl EmbeddedKanidm {
         k.domain = cfg.domain.clone();
         k.origin = Url::parse(&cfg.origin)
             .with_context(|| format!("parsing origin URL {:?}", cfg.origin))?;
-        k.role = if cfg.kanidm.enable_ui {
-            ServerRole::WriteReplica
-        } else {
-            ServerRole::WriteReplicaNoUI
-        };
+        k.role = ServerRole::WriteReplicaNoUI;
         k.http_client_address_info = HttpAddressInfo::XForwardForAllSourcesTrusted;
         k.tls_config = Some(tls);
         if let Some(ref ob) = cfg.kanidm.online_backup {
@@ -213,45 +211,14 @@ impl EmbeddedKanidm {
         parse_kanidm_entry(&val, &self.domain)
     }
 
-    /// Validates an incoming Kanidm browser session cookie ONLY via embedded `/v1/self`.
     pub async fn introspect_cookie_only(&self, headers: &HeaderMap) -> Option<KanidmIdentity> {
-        let cookie = headers.get(axum::http::header::COOKIE)?;
-        let url = self.base_url.join("v1/self").ok()?;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::COOKIE, cookie.as_bytes())
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: Value = resp.json().await.ok()?;
-        parse_kanidm_entry(&val, &self.domain)
-    }
-
-    /// Validates an incoming Kanidm Bearer token or browser session cookie via embedded `/v1/self`.
-    pub async fn introspect_headers(&self, headers: &HeaderMap) -> Option<KanidmIdentity> {
-        let has_cookie = headers.contains_key(axum::http::header::COOKIE);
-        let has_auth = headers.contains_key(axum::http::header::AUTHORIZATION);
-        if !has_cookie && !has_auth {
-            return None;
-        }
-        let url = self.base_url.join("v1/self").ok()?;
-        let mut req = self.client.get(url);
-        if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
-            req = req.header(reqwest::header::AUTHORIZATION, auth.as_bytes());
-        }
-        if let Some(cookie) = headers.get(axum::http::header::COOKIE) {
-            req = req.header(reqwest::header::COOKIE, cookie.as_bytes());
-        }
-        let resp = req.send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let val: Value = resp.json().await.ok()?;
-        parse_kanidm_entry(&val, &self.domain)
+        let session = browser::session(headers)?;
+        let mut auth = HeaderMap::new();
+        auth.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {session}")).ok()?,
+        );
+        self.introspect_bearer_only(&auth).await
     }
 
     pub async fn proxy_request(&self, req: AxumRequest, peer_ip: IpAddr) -> Response {
@@ -280,6 +247,9 @@ impl EmbeddedKanidm {
             }
         };
 
+        let discovery = target_url.path().contains("/.well-known/")
+            && (target_url.path().contains("openid-configuration")
+                || target_url.path().contains("oauth-authorization-server"));
         let mut upstream = self.client.request(method, target_url);
         for (name, value) in &parts.headers {
             if is_hop_by_hop(name.as_str()) {
@@ -325,6 +295,20 @@ impl EmbeddedKanidm {
             }
         };
 
+        if discovery && status.is_success() {
+            let Ok(mut document) = serde_json::from_slice::<Value>(&resp_bytes) else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let Ok(endpoint) = self.kanidm_cfg.origin.join("/auth/authorize") else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            if let Some(value) = document.get_mut("authorization_endpoint") {
+                *value = Value::String(endpoint.to_string());
+            }
+            out_headers.remove("content-length");
+            out_headers.remove("etag");
+            return (status, out_headers, axum::Json(document)).into_response();
+        }
         let mut response = Response::new(AxumBody::from(resp_bytes));
         *response.status_mut() = status;
         *response.headers_mut() = out_headers;
@@ -333,7 +317,11 @@ impl EmbeddedKanidm {
 }
 
 pub fn parse_kanidm_entry(entry: &Value, domain: &str) -> Option<KanidmIdentity> {
-    let attrs = entry.get("attrs")?.as_object()?;
+    let attrs = entry
+        .get("youare")
+        .unwrap_or(entry)
+        .get("attrs")?
+        .as_object()?;
     let spn = attrs
         .get("spn")
         .and_then(|v| v.as_array())

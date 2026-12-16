@@ -10,7 +10,7 @@ use gate::server::{
     token::generate_mldsa65_keypair_b64,
 };
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -42,7 +42,6 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
             ldap_listen: None,
             admin_sock: Some(dir.path().join("kanidm-admin.sock")),
             tls_dir: Some(dir.path().join("internal-tls")),
-            enable_ui: false,
             threads: 2,
             service_token_file: None,
             online_backup: None,
@@ -96,7 +95,122 @@ async fn embedded_kanidmd_core_boots_proxies_and_shuts_down_cleanly() {
     let self_resp = client.get(format!("{base}/v1/self")).send().await.unwrap();
     assert_eq!(self_resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 4. Clean shutdown of embedded kanidmd_core.
+    for path in [
+        "/ui/login",
+        "/ui/oauth2",
+        "/ui/apps",
+        "/pkg/style.js",
+        "/manifest.webmanifest",
+        "/portal",
+    ] {
+        let response = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let browser = |op: &str| {
+        client
+            .post(format!("{base}/api/v1/browser/{op}"))
+            .header("origin", "https://auth.example.test")
+            .header("x-gate-browser", "1")
+    };
+    let foreign = client
+        .post(format!("{base}/api/v1/browser/login"))
+        .header("origin", "https://other.example.test")
+        .header("x-gate-browser", "1")
+        .json("idm_admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let no_step = browser("step")
+        .json(&json!({"begin":"password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_step.status(), StatusCode::UNAUTHORIZED);
+
+    let config_file = dir.path().join("test.toml");
+    std::fs::write(
+        &config_file,
+        format!(
+            r#"
+domain="auth.example.test"
+origin="https://auth.example.test"
+listen="127.0.0.1:8443"
+[database]
+url="sqlite://{}/gate.db"
+[kanidm]
+enabled=true
+admin-sock="{}/kanidm-admin.sock"
+[auth.token]
+mldsa65-secret-file="{}/mldsa65.key"
+issuer="https://auth.servworks.dev/"
+audience="gate"
+"#,
+            dir.path().display(),
+            dir.path().display(),
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let recovery = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args([
+            "admin",
+            "kanidm",
+            "recover-account",
+            "idm_admin",
+            "--json",
+            "-f",
+        ])
+        .arg(&config_file)
+        .output()
+        .unwrap();
+    assert!(recovery.status.success());
+    let fixture: Value = serde_json::from_slice(&recovery.stdout).unwrap();
+    let login = browser("login").json("idm_admin").send().await.unwrap();
+    assert!(login.status().is_success());
+    let extract = |response: &reqwest::Response, name: &str| {
+        let value = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|c| c.starts_with(name))
+            .unwrap();
+        assert!(value.contains("Secure; HttpOnly; SameSite=Lax") && !value.contains("Domain="));
+        value.split(';').next().unwrap().to_string()
+    };
+    let step = extract(&login, "__Host-gate-step=");
+    let begin = browser("step")
+        .header("cookie", step)
+        .json(&json!({"begin":"password"}))
+        .send()
+        .await
+        .unwrap();
+    let step = extract(&begin, "__Host-gate-step=");
+    let success = browser("step")
+        .header("cookie", step)
+        .json(&json!({"cred":{"password":fixture["password"]}}))
+        .send()
+        .await
+        .unwrap();
+    let session = extract(&success, "__Host-gate-id=");
+    assert!(success.json::<Value>().await.unwrap() == json!({"success":true}));
+    let who = client
+        .get(format!("{base}/api/v1/auth/whoami"))
+        .header("cookie", &session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(who.json::<Value>().await.unwrap()["sub"], "idm_admin");
+    let out = browser("logout")
+        .header("cookie", session)
+        .json(&Value::Null)
+        .send()
+        .await
+        .unwrap();
+    assert!(out.status().is_success());
+    assert!(extract(&out, "__Host-gate-id=").ends_with('='));
+
     if let Some(ref kanidm) = state.kanidm {
         kanidm.shutdown().await;
     }

@@ -26,7 +26,7 @@ const DEFAULT_SSH_NAMESPACE: &str = "servworks-login:gate";
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/whoami", get(whoami))
-        .route("/api/v1/auth/cli-login", get(cli_login))
+        .route("/api/v1/auth/cli-login", get(cli_login).post(cli_login))
         .route("/api/v1/auth/cli-exchange", post(cli_exchange))
         .route(
             "/api/v1/auth/ssh-keys",
@@ -72,12 +72,27 @@ async fn cli_login(
     State(state): State<AppState>,
     identity: Identity,
     Query(q): Query<CliLoginQuery>,
+    headers: HeaderMap,
+    method: axum::http::Method,
 ) -> Result<Response, ApiError> {
-    let sub = identity.require_signed_in()?.to_owned();
     let mut cb = oath::flows::validate_loopback_callback(&q.callback)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     oath::flows::validate_login_state(&q.state).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
+    let browser = identity.sub.is_none()
+        || (identity.auth_method == super::AuthMethod::Kanidm
+            && !headers.contains_key("authorization"));
+    if browser && method == axum::http::Method::GET && state.kanidm.is_some() {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("callback", cb.as_str())
+            .append_pair("state", &q.state)
+            .finish();
+        return Ok(Redirect::to(&format!("/auth/cli?{query}")).into_response());
+    }
+    let sub = identity.require_signed_in()?.to_owned();
+    if browser && headers.get("x-gate-browser").and_then(|v| v.to_str().ok()) != Some("1") {
+        return Err(ApiError::Forbidden("Browser approval required".into()));
+    }
     let scope = StoredScope {
         admin: identity.admin,
         groups: identity.groups,
@@ -92,6 +107,9 @@ async fn cli_login(
     cb.query_pairs_mut()
         .append_pair("code", &code)
         .append_pair("state", &q.state);
+    if method == axum::http::Method::POST {
+        return Ok(Json(json!({"redirect":cb})).into_response());
+    }
     Ok(Redirect::to(cb.as_str()).into_response())
 }
 

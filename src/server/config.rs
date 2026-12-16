@@ -100,8 +100,6 @@ pub struct KanidmConfig {
     pub admin_sock: Option<PathBuf>,
     #[serde(default, alias = "tls_dir")]
     pub tls_dir: Option<PathBuf>,
-    #[serde(default, alias = "enable_ui")]
-    pub enable_ui: bool,
     #[serde(default = "default_kanidm_threads")]
     pub threads: usize,
     #[serde(default, alias = "service_token_file")]
@@ -119,7 +117,6 @@ impl Default for KanidmConfig {
             ldap_listen: None,
             admin_sock: None,
             tls_dir: None,
-            enable_ui: false,
             threads: default_kanidm_threads(),
             service_token_file: None,
             online_backup: None,
@@ -157,7 +154,7 @@ impl Default for ForwardAuthConfig {
 }
 
 fn default_forward_login_url() -> String {
-    "/portal".into()
+    "/auth/login".into()
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -307,7 +304,7 @@ groups_header = "X-Forwarded-Groups"
 admin_group = "servworks_admins"
 
 [forward_auth]
-login_url = "/ui/login"
+login_url = "/auth/login"
 "#;
         let cfg: Config = toml::from_str(raw).unwrap();
         assert!(cfg.validate().is_ok());

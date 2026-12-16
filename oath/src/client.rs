@@ -732,7 +732,8 @@ pub async fn run_ssh_login(
     identity: Option<&Path>,
 ) -> Result<String> {
     let tmp = tempfile::tempdir()?;
-    let (sign_key_path, public_key, use_agent) = resolve_ssh_signing_identity(identity, tmp.path())?;
+    let (sign_key_path, public_key, use_agent) =
+        resolve_ssh_signing_identity(identity, tmp.path())?;
 
     let client = build_http_client(Duration::from_secs(30))?;
     let ch_resp = client

@@ -70,11 +70,20 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 pub fn control_router(state: AppState) -> Router<AppState> {
-    let api = Router::new()
+    let api = if state.kanidm.is_none() {
+        portal::routes()
+    } else {
+        Router::new()
+    };
+    let api = api
         .merge(auth::endpoints::routes())
+        .route(
+            "/api/v1/browser/{operation}",
+            axum::routing::post(crate::server::kanidm::browser::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .merge(tokens::routes())
         .merge(policies::routes())
-        .merge(portal::routes())
         .layer(middleware::from_fn(security_headers));
 
     Router::new()

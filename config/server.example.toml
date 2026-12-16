@@ -22,7 +22,6 @@ db-path = "/var/lib/gate/kanidm.db"
 internal-bind = "127.0.0.1:18443"
 # ldap-listen = "[::]:636"
 admin-sock = "/run/gate/kanidm-admin.sock"
-enable-ui = false
 threads = 4
 
 # Master Servworks PQ JWS signing authority
@@ -50,7 +49,7 @@ max-ttl = "30d"
 # Built-in Caddy/Nginx/Traefik forward-auth endpoint (GET /api/v1/auth/forward)
 [forward-auth]
 # proxy-secret-file = "/run/credentials/gate.service/forward-proxy-secret"
-login-url = "/portal"
+login-url = "/auth/login"
 admin-group = "servworks_admins"
 
 # Optional revocation webhook fan-out to sibling Servworks services

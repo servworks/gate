@@ -48,6 +48,14 @@ async fn kanidm_fallback(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
+    let path = req.uri().path();
+    if !["/v1/", "/oauth2/", "/scim/", "/.well-known/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        && !matches!(path, "/status" | "/oauth2")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if let Some(ref kanidm) = state.kanidm {
         state
             .metrics
@@ -79,9 +87,10 @@ pub async fn run(config_path: Option<PathBuf>, args: ServeArgs) -> Result<()> {
     let listen = cfg.listen;
     let tls_cfg = cfg.tls.clone();
     let state = AppState::initialize(cfg).await?;
-    let _backup_task = if let (Some(s3_cfg), Some(interval_secs)) =
-        (state.config.backup.s3.clone(), state.config.backup.interval_secs)
-    {
+    let _backup_task = if let (Some(s3_cfg), Some(interval_secs)) = (
+        state.config.backup.s3.clone(),
+        state.config.backup.interval_secs,
+    ) {
         Some(crate::server::backup::spawn_scheduled_backup(
             state.config.database.url.clone(),
             s3_cfg,

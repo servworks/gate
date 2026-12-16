@@ -22,10 +22,12 @@ pub async fn upload_backup_file(
 /// Downloads and decrypts (if encrypted) a backup object from S3 to verify readability and integrity.
 pub async fn verify_s3_backup(cfg: &S3BackupConfig, object_name: &str) -> Result<usize> {
     let client = S3Client::new(cfg.clone())?;
-    let bytes = client
-        .get_backup_bytes(object_name)
-        .await?
-        .ok_or_else(|| anyhow!("backup object {object_name:?} not found in bucket {}", cfg.bucket))?;
+    let bytes = client.get_backup_bytes(object_name).await?.ok_or_else(|| {
+        anyhow!(
+            "backup object {object_name:?} not found in bucket {}",
+            cfg.bucket
+        )
+    })?;
     ensure!(!bytes.is_empty(), "backup object {object_name:?} is empty");
     Ok(bytes.len())
 }

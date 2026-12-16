@@ -230,8 +230,14 @@ impl FromRequestParts<AppState> for Identity {
             }
         }
 
-        // 3. Embedded Kanidm browser session cookie.
-        if let Some(ref kanidm) = state.kanidm
+        // Gate browser session.
+        let same_origin = parts
+            .headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            == Some(state.config.origin.trim_end_matches('/'));
+        if (parts.method.is_safe() || same_origin)
+            && let Some(ref kanidm) = state.kanidm
             && let Some(kid) = kanidm.introspect_cookie_only(&parts.headers).await
         {
             let id =

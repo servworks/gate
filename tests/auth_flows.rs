@@ -89,7 +89,7 @@ async fn proxy_no_fallthrough_policies_forward_auth_web_login_and_webhook() {
         },
         forward_auth: ForwardAuthConfig {
             proxy_secret_file: Some(fwd_secret_path),
-            login_url: "/ui/login".into(),
+            login_url: "/auth/login".into(),
             admin_group: "servworks_admins".into(),
         },
         revocation: RevocationConfig {
@@ -259,7 +259,7 @@ async fn proxy_no_fallthrough_policies_forward_auth_web_login_and_webhook() {
         .await
         .unwrap();
     assert_eq!(html_anon.status(), StatusCode::SEE_OTHER);
-    assert_eq!(html_anon.headers()["location"], "/ui/login");
+    assert_eq!(html_anon.headers()["location"], "/auth/login");
 
     let fwd_ok = client
         .get(format!("{base}/api/v1/auth/forward"))

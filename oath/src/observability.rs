@@ -229,7 +229,10 @@ mod tests {
         let child = parsed.child();
         assert_eq!(child.trace_id, root.trace_id);
         assert_ne!(child.parent_id, root.parent_id);
-        assert!(TraceContext::parse("00-00000000000000000000000000000000-0102030405060708-01").is_none());
+        assert!(
+            TraceContext::parse("00-00000000000000000000000000000000-0102030405060708-01")
+                .is_none()
+        );
     }
 
     #[cfg(feature = "http")]

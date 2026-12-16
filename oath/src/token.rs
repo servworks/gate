@@ -315,8 +315,7 @@ impl TokenVerifier {
     }
 
     pub fn jwks_key_count(&self) -> usize {
-        self.static_mldsa65_pks.len()
-            + self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0)
+        self.static_mldsa65_pks.len() + self.extra_mldsa65_pks.read().map(|g| g.len()).unwrap_or(0)
     }
 
     pub fn with_default_alg(mut self, alg: Option<TokenAlg>) -> Self {

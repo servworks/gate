@@ -13,7 +13,6 @@ let
       db-path = "/var/lib/gate/kanidm.db";
       internal-bind = cfg.kanidm.internalBind;
       admin-sock = "/run/gate/kanidm-admin.sock";
-      enable-ui = cfg.kanidm.enableUi;
       threads = cfg.kanidm.threads;
     } // lib.optionalAttrs (cfg.kanidm.ldapListen != null) {
       ldap-listen = cfg.kanidm.ldapListen;
@@ -210,11 +209,6 @@ in
         default = null;
         description = "Optional LDAPS bind address exposed by embedded Kanidm.";
       };
-      enableUi = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = "Enable Kanidm's built-in web UI.";
-      };
       threads = lib.mkOption {
         type = lib.types.int;
         default = 4;
@@ -248,7 +242,7 @@ in
       };
       loginUrl = lib.mkOption {
         type = lib.types.str;
-        default = if cfg.kanidm.enable && cfg.kanidm.enableUi then "/ui/login" else "/portal";
+        default = "/auth/login";
         description = "Redirect target for unauthenticated HTML requests to /api/v1/auth/forward.";
       };
       adminGroup = lib.mkOption {
