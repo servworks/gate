@@ -13,7 +13,8 @@ use url::Url;
 use crate::{
     client::{
         ApiClient, ClientApp, ClientConfig, HttpApiError, OathSessionStore, ServerProfile,
-        ServiceDirectory, resolve_direct_token, run_device_login, run_ssh_login, run_web_login,
+        ServiceDirectory, decode_jwt_jti, resolve_direct_token, run_device_login, run_ssh_login,
+        run_web_login, validate_server_url,
     },
     credentials::{CredentialStore, migrate_legacy_config_secrets},
     token::unix_now,
@@ -38,35 +39,41 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Default, Args)]
 pub struct GlobalArgs {
     /// Emit machine-readable JSON output
-    #[arg(long, global = true)]
+    #[arg(id = "global_json", long = "json", global = true)]
     pub json: bool,
 
     /// Output format (table, json, plain)
-    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Table)]
+    #[arg(
+        id = "global_format",
+        long = "format",
+        global = true,
+        value_enum,
+        default_value_t = OutputFormat::Table
+    )]
     pub format: OutputFormat,
 
     /// Config file path (client or server depending on subcommand)
-    #[arg(short = 'f', long, global = true)]
+    #[arg(id = "global_config", short = 'f', long = "config", global = true)]
     pub config: Option<PathBuf>,
 
     /// Named server profile to use
-    #[arg(long, global = true)]
+    #[arg(id = "global_server", long = "server", global = true)]
     pub server: Option<String>,
 
     /// Explicit server URL override
-    #[arg(long, global = true)]
+    #[arg(id = "global_url", long = "url", global = true)]
     pub url: Option<String>,
 
     /// Explicit bearer token override
-    #[arg(long, global = true)]
+    #[arg(id = "global_token", long = "token", global = true)]
     pub token: Option<String>,
 
     /// Suppress non-essential output
-    #[arg(short = 'q', long, global = true)]
+    #[arg(id = "global_quiet", short = 'q', long = "quiet", global = true)]
     pub quiet: bool,
 
     /// Disable ANSI color output
-    #[arg(long, global = true)]
+    #[arg(id = "global_no_color", long = "no-color", global = true)]
     pub no_color: bool,
 }
 
@@ -177,11 +184,15 @@ impl Table {
                 .join("\n");
         }
         let cols = self.headers.len();
-        let mut widths = self.headers.iter().map(String::len).collect::<Vec<_>>();
+        let mut widths = self
+            .headers
+            .iter()
+            .map(|h| h.chars().count())
+            .collect::<Vec<_>>();
         for r in &self.rows {
             for (i, cell) in r.iter().enumerate() {
                 if i < cols {
-                    widths[i] = widths[i].max(cell.len());
+                    widths[i] = widths[i].max(cell.chars().count());
                 }
             }
         }
@@ -227,7 +238,11 @@ pub fn print_kv(pairs: &[(&str, String)], format: OutputFormat) {
         }
         return;
     }
-    let width = pairs.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let width = pairs
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
     for (k, v) in pairs {
         println!("{:<width$}  {v}", format!("{k}:"), width = width + 1);
     }
@@ -248,7 +263,14 @@ pub fn emit_output<T: Serialize>(
 
 pub fn print_completions<C: CommandFactory>(bin_name: &str, shell: Shell) {
     let mut cmd = C::command();
-    generate(shell, &mut cmd, bin_name, &mut io::stdout());
+    let mut buf = Vec::new();
+    generate(shell, &mut cmd, bin_name, &mut buf);
+    let mut out = io::stdout().lock();
+    if let Err(err) = io::Write::write_all(&mut out, &buf)
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("error writing completions: {err}");
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -259,6 +281,9 @@ pub struct AuthLoginArgs {
     pub url: Option<String>,
     /// Optional token (or `-` to read from stdin)
     pub token: Option<String>,
+    /// Read bearer token from stdin
+    #[arg(long, conflicts_with_all = ["web", "ssh", "device"])]
+    pub token_stdin: bool,
     /// Authenticate via browser redirect flow
     #[arg(long, conflicts_with_all = ["ssh", "device"])]
     pub web: bool,
@@ -309,6 +334,19 @@ pub enum AuthProfileCommand {
     Rm { name: String },
 }
 
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub async fn run_standard_login(
     app: ClientApp,
     global: &GlobalArgs,
@@ -316,8 +354,24 @@ pub async fn run_standard_login(
     ssh_namespace: &str,
     save_as_sso_issuer: bool,
 ) -> Result<()> {
-    let profile_name = args.name.clone().unwrap_or_else(|| "default".to_owned());
-    let raw_url = match args.url.as_deref() {
+    let env_server = std::env::var(app.env_server())
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let profile_name = args
+        .name
+        .clone()
+        .or_else(|| global.server.clone())
+        .or(env_server)
+        .unwrap_or_else(|| "default".to_owned());
+    let env_url = std::env::var(app.env_url())
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let raw_url = match args
+        .url
+        .as_deref()
+        .or(global.url.as_deref())
+        .or(env_url.as_deref())
+    {
         Some(u) => u.to_owned(),
         None => {
             let dir = ServiceDirectory::load_default().unwrap_or_default();
@@ -332,6 +386,7 @@ pub async fn run_standard_login(
         }
     };
     let url = Url::parse(&raw_url).with_context(|| format!("invalid URL {raw_url:?}"))?;
+    validate_server_url(&url, args.insecure_http)?;
     let base = url.as_str().trim_end_matches('/');
 
     let token = if args.web {
@@ -342,8 +397,19 @@ pub async fn run_standard_login(
         let dev_url = Url::parse(&format!("{base}/oauth2/device_authorization"))?;
         let tok_url = Url::parse(&format!("{base}/oauth2/token"))?;
         Some(run_device_login(&dev_url, &tok_url, app.name, Some("openid profile")).await?)
-    } else {
+    } else if args.token_stdin {
+        if args.token.is_some() {
+            bail!("--token-stdin cannot be combined with a positional token argument");
+        }
+        resolve_direct_token(app, Some("-"))?
+    } else if args.token.is_some() {
         resolve_direct_token(app, args.token.as_deref())?
+    } else if let Some(ref gtok) = global.token
+        && !gtok.trim().is_empty()
+    {
+        Some(gtok.trim().to_owned())
+    } else {
+        resolve_direct_token(app, None)?
     };
 
     let cfg_path = global.client_config_path(app)?;
@@ -363,10 +429,6 @@ pub async fn run_standard_login(
         store.set_profile_token(app.name, &profile_name, None, tok, Some(base))?;
         if save_as_sso_issuer {
             store.set_issuer_session(base, tok)?;
-            OathSessionStore::save_default_jwt(base, tok)?;
-        } else if let Some(ref iss) = args.issuer {
-            store.set_issuer_session(iss, tok)?;
-            OathSessionStore::save_default_jwt(iss, tok)?;
         }
     }
 
@@ -375,7 +437,7 @@ pub async fn run_standard_login(
     if make_default {
         cfg.default_server = Some(profile_name.clone());
     }
-    cfg.save(&cfg_path)?;
+    cfg.save_for(app, &cfg_path)?;
 
     let out = json!({
         "profile": profile_name,
@@ -405,10 +467,14 @@ pub async fn run_standard_logout(
 ) -> Result<()> {
     let cfg_path = global.client_config_path(app)?;
     let cfg = ClientConfig::load(&cfg_path)?;
+    let env_server = std::env::var(app.env_server())
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let name = args
         .name
         .clone()
         .or_else(|| global.server.clone())
+        .or(env_server)
         .or_else(|| cfg.default_server.clone())
         .unwrap_or_else(|| "default".to_owned());
     let prof = cfg.servers.get(&name);
@@ -417,17 +483,82 @@ pub async fn run_standard_logout(
         .or(cfg.credential_helper.as_ref());
     let store = CredentialStore::new(helper);
 
+    let issuer_url = prof
+        .and_then(|p| p.issuer.clone())
+        .or_else(|| {
+            (app.name == "gate").then(|| {
+                prof.map(|p| p.url.as_str().to_owned())
+                    .or_else(|| global.url.clone())
+            })?
+        })
+        .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer));
+
     let mut revoked = false;
-    if args.revoke
-        && let Some(p) = prof
-        && let Ok(client) = ApiClient::from_profile_async(app, &name, p, app.name).await
-        && let Ok(who) = client.get_json("/api/v1/auth/whoami").await
-        && let Some(jti) = who.get("jti").and_then(Value::as_str)
-    {
-        revoked = client
-            .delete(&format!("/api/v1/tokens/{jti}"))
-            .await
-            .is_ok();
+    if args.revoke {
+        let mut effective_prof = prof.cloned();
+        if let Some(ref url_override) = global.url
+            && let Ok(parsed) = Url::parse(url_override)
+        {
+            let insecure = crate::client::is_loopback_host(parsed.host_str());
+            if let Ok(mut p) = ServerProfile::new(parsed, global.token.clone(), insecure) {
+                p.credential_helper = helper.cloned();
+                effective_prof = Some(p);
+            }
+        } else if let (Some(p), Some(tok)) = (effective_prof.as_mut(), global.token.as_ref()) {
+            p.token = Some(tok.clone());
+        }
+
+        if let Some(ref p) = effective_prof
+            && let Ok(client) = ApiClient::from_profile_async(app, &name, p, app.name).await
+            && let Ok(who) = client.get_json("/api/v1/auth/whoami").await
+            && let Some(jti) = who.get("jti").and_then(Value::as_str)
+        {
+            let enc = encode_path_segment(jti);
+            revoked = client
+                .delete(&format!("/api/v1/tokens/{enc}"))
+                .await
+                .is_ok();
+        }
+
+        if args.sso
+            && let Some(ref iss) = issuer_url
+            && let Ok(iss_parsed) = Url::parse(iss)
+            && validate_server_url(&iss_parsed, prof.is_some_and(|p| p.insecure_http)).is_ok()
+        {
+            let iss_tok = store
+                .get_issuer_session(iss)
+                .ok()
+                .flatten()
+                .map(|r| r.token)
+                .or_else(|| {
+                    OathSessionStore::load_default()
+                        .ok()
+                        .and_then(|s| s.get_valid(iss))
+                        .map(|s| s.token)
+                });
+            if let Some(tok) = iss_tok
+                && let Ok(iss_client) = ApiClient::from_token(iss_parsed, Some(tok.clone()))
+            {
+                let jti = match decode_jwt_jti(&tok) {
+                    Some(j) => Some(j),
+                    None => iss_client
+                        .get_json("/api/v1/auth/whoami")
+                        .await
+                        .ok()
+                        .and_then(|w| w.get("jti").and_then(Value::as_str).map(ToOwned::to_owned)),
+                };
+                if let Some(jti) = jti {
+                    let enc = encode_path_segment(&jti);
+                    if iss_client
+                        .delete(&format!("/api/v1/tokens/{enc}"))
+                        .await
+                        .is_ok()
+                    {
+                        revoked = true;
+                    }
+                }
+            }
+        }
     }
 
     let removed_profile = store.delete_profile_token(
@@ -437,11 +568,7 @@ pub async fn run_standard_logout(
     )?;
     let mut removed_sso = false;
     if args.sso
-        && let Some(iss) = prof.and_then(|p| p.issuer.as_deref()).or_else(|| {
-            (app.name == "gate")
-                .then(|| prof.map(|p| p.url.as_str()))
-                .flatten()
-        })
+        && let Some(ref iss) = issuer_url
     {
         removed_sso = store.delete_issuer_session(iss)?;
         let _ = OathSessionStore::remove_default(iss);
@@ -505,9 +632,13 @@ pub fn run_standard_profile(
             })
         }
         AuthProfileCommand::Show { name } => {
+            let env_server = std::env::var(app.env_server())
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             let key = name
                 .as_deref()
                 .or(global.server.as_deref())
+                .or(env_server.as_deref())
                 .or(cfg.default_server.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("no profile specified and no default configured"))?;
             let p = cfg
@@ -538,7 +669,7 @@ pub fn run_standard_profile(
         }
         AuthProfileCommand::Use { name } => {
             cfg.set_default(name)?;
-            cfg.save(&cfg_path)?;
+            cfg.save_for(app, &cfg_path)?;
             let out = json!({ "default_server": name });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Default profile", name.clone())], fmt);
@@ -549,7 +680,7 @@ pub fn run_standard_profile(
             if !cfg.remove_profile(name) {
                 bail!("server profile {name:?} not found");
             }
-            cfg.save(&cfg_path)?;
+            cfg.save_for(app, &cfg_path)?;
             let store = CredentialStore::new(
                 prof.as_ref()
                     .and_then(|p| p.credential_helper.as_ref())
@@ -582,9 +713,9 @@ pub async fn run_standard_status(
     if let Some(ref tok) = token {
         let (exp, sub) = crate::client::decode_jwt_exp_sub(tok);
         subject = sub;
-        expires_in = Some((exp as i64) - (unix_now() as i64));
+        expires_in = exp.map(|e| (e as i64) - (unix_now() as i64));
     }
-    if let Ok(client) = ApiClient::from_profile_async(app, &name, &prof, audience).await {
+    if let Ok(client) = ApiClient::from_token(prof.url.clone(), token.clone()) {
         reachable = client.get_json("/api/v1/auth/whoami").await.is_ok()
             || client.get_json("/healthz").await.is_ok();
     }
@@ -688,4 +819,88 @@ pub fn print_whoami_human(val: &Value, fmt: OutputFormat) {
         }
     }
     print_kv(&rows, fmt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct DummyCli {
+        #[command(flatten)]
+        global: GlobalArgs,
+        #[command(subcommand)]
+        cmd: DummySub,
+    }
+
+    #[derive(Debug, Subcommand)]
+    enum DummySub {
+        Set {
+            url: String,
+            format: String,
+            token: Option<String>,
+        },
+        Login(AuthLoginArgs),
+    }
+
+    #[test]
+    fn global_args_ids_do_not_collide_with_subcommand_args() {
+        DummyCli::command().debug_assert();
+        let parsed = DummyCli::try_parse_from([
+            "dummy",
+            "--json",
+            "set",
+            "https://example.test",
+            "pem",
+            "sub-tok",
+        ])
+        .unwrap();
+        assert!(parsed.global.json);
+        match parsed.cmd {
+            DummySub::Set { url, format, token } => {
+                assert_eq!(url, "https://example.test");
+                assert_eq!(format, "pem");
+                assert_eq!(token.as_deref(), Some("sub-tok"));
+            }
+            _ => panic!("expected Set"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_standard_login_validates_url_before_invoking_flow() {
+        let app = ClientApp::new("gate", "GATE");
+        let global = GlobalArgs::default();
+        let args = AuthLoginArgs {
+            name: Some("prod".into()),
+            url: Some("http://auth.example.com".into()),
+            token: None,
+            token_stdin: false,
+            web: true,
+            ssh: false,
+            device: false,
+            identity: None,
+            issuer: None,
+            insecure_http: false,
+            set_default: false,
+        };
+        let err = run_standard_login(app, &global, &args, "servworks-login:gate", true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("refusing plain http://"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn table_render_uses_char_width_not_byte_len() {
+        let mut t = Table::new(&["NAME", "VAL"]);
+        t.row(["αβ", "1"]);
+        t.row(["ab", "2"]);
+        let rendered = t.render(OutputFormat::Table);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1].chars().count(), lines[2].chars().count());
+    }
 }

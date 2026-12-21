@@ -3,7 +3,7 @@ use clap::Subcommand;
 use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::{Value, json};
 
-use crate::client::http::ApiClient;
+use crate::client::{encode_path_segment, http::ApiClient};
 
 #[derive(Debug, Subcommand)]
 pub enum IdmCommand {
@@ -133,7 +133,8 @@ pub async fn run_user(api: &ApiClient, global: &GlobalArgs, cmd: UserCommand) ->
             })
         }
         UserCommand::Show { name } => {
-            let val = api.get_json(&format!("/v1/person/{name}")).await?;
+            let enc = encode_path_segment(&name);
+            let val = api.get_json(&format!("/v1/person/{enc}")).await?;
             emit_output(global, &val, |fmt| {
                 print_kv(
                     &[
@@ -158,7 +159,8 @@ pub async fn run_user(api: &ApiClient, global: &GlobalArgs, cmd: UserCommand) ->
             })
         }
         UserCommand::Rm { name } => {
-            api.delete(&format!("/v1/person/{name}")).await?;
+            let enc = encode_path_segment(&name);
+            api.delete(&format!("/v1/person/{enc}")).await?;
             let out = json!({ "deleted": name });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Deleted user", name)], fmt);
@@ -191,18 +193,20 @@ pub async fn run_group(api: &ApiClient, global: &GlobalArgs, cmd: GroupCommand) 
         }
         GroupCommand::Member { command } => match command {
             GroupMemberCommand::Add { group, member } => {
+                let enc = encode_path_segment(&group);
                 let val = api
-                    .post_json(&format!("/v1/group/{group}/_attr/member"), &json!([member]))
+                    .post_json(&format!("/v1/group/{enc}/_attr/member"), &json!([member]))
                     .await?;
                 emit_output(global, &val, |fmt| {
                     print_kv(&[("Group", group), ("Added", member)], fmt);
                 })
             }
             GroupMemberCommand::Rm { group, member } => {
+                let enc = encode_path_segment(&group);
                 let val = api
                     .request_json(
                         reqwest::Method::DELETE,
-                        &format!("/v1/group/{group}/_attr/member"),
+                        &format!("/v1/group/{enc}/_attr/member"),
                         Some(&json!([member])),
                     )
                     .await?;
@@ -212,7 +216,8 @@ pub async fn run_group(api: &ApiClient, global: &GlobalArgs, cmd: GroupCommand) 
             }
         },
         GroupCommand::Rm { name } => {
-            api.delete(&format!("/v1/group/{name}")).await?;
+            let enc = encode_path_segment(&name);
+            api.delete(&format!("/v1/group/{enc}")).await?;
             let out = json!({ "deleted": name });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Deleted group", name)], fmt);
@@ -240,7 +245,8 @@ pub async fn run_oauth2(api: &ApiClient, global: &GlobalArgs, cmd: Oauth2Command
             })
         }
         Oauth2Command::Show { name } => {
-            let val = api.get_json(&format!("/v1/oauth2/{name}")).await?;
+            let enc = encode_path_segment(&name);
+            let val = api.get_json(&format!("/v1/oauth2/{enc}")).await?;
             emit_output(global, &val, |fmt| {
                 print_kv(
                     &[
@@ -289,8 +295,9 @@ pub async fn run_oauth2(api: &ApiClient, global: &GlobalArgs, cmd: Oauth2Command
             })
         }
         Oauth2Command::Secret { name } => {
+            let enc = encode_path_segment(&name);
             let val = api
-                .get_json(&format!("/v1/oauth2/{name}/_basic_secret"))
+                .get_json(&format!("/v1/oauth2/{enc}/_basic_secret"))
                 .await?;
             emit_output(global, &val, |fmt| {
                 let sec = val
@@ -301,7 +308,8 @@ pub async fn run_oauth2(api: &ApiClient, global: &GlobalArgs, cmd: Oauth2Command
             })
         }
         Oauth2Command::Rm { name } => {
-            api.delete(&format!("/v1/oauth2/{name}")).await?;
+            let enc = encode_path_segment(&name);
+            api.delete(&format!("/v1/oauth2/{enc}")).await?;
             let out = json!({ "deleted": name });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Deleted OAuth2 client", name)], fmt);

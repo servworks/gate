@@ -38,6 +38,9 @@ pub fn pattern_covered_by(holder_pat: &str, req_pat: &str, literal_slash: bool) 
     if holder_pat == req_pat {
         return true;
     }
+    if literal_slash && req_pat.contains("**") {
+        return false;
+    }
     if holder_pat == "*" {
         return !literal_slash || !req_pat.contains('/');
     }
@@ -451,7 +454,11 @@ impl SiloAccess {
             }
             let mut p_merged = SiloPrefixPermissions::default();
             for (pat, perm) in &self.prefixes {
-                if pattern_covered_by(pat, req_pat, false) {
+                if let (Some((held_bucket, held_key)), Some((req_bucket, req_key))) =
+                    (pat.split_once('/'), req_pat.split_once('/'))
+                    && pattern_covered_by(held_bucket, req_bucket, true)
+                    && pattern_covered_by(held_key, req_key, false)
+                {
                     p_merged.merge_or(perm);
                 }
             }
@@ -842,13 +849,31 @@ impl ServworksClaims {
         if let Some(ref w) = other.warp {
             self.warp.get_or_insert_with(Default::default).merge_or(w);
         }
+        if let Some(legacy_val) = self.extra.get("desk")
+            && let Ok(legacy_desk) = serde_json::from_value::<DeskAccess>(legacy_val.clone())
+        {
+            self.extra.remove("desk");
+            self.desk
+                .get_or_insert_with(Default::default)
+                .merge_or(&legacy_desk);
+        }
         if let Some(ref d) = other.desk {
             self.desk.get_or_insert_with(Default::default).merge_or(d);
+        }
+        if let Some(other_legacy) = other.extra.get("desk")
+            && let Ok(legacy_desk) = serde_json::from_value::<DeskAccess>(other_legacy.clone())
+        {
+            self.desk
+                .get_or_insert_with(Default::default)
+                .merge_or(&legacy_desk);
         }
         if let Some(ref g) = other.gate {
             self.gate.get_or_insert_with(Default::default).merge_or(g);
         }
         for (k, v) in &other.extra {
+            if k == "desk" && serde_json::from_value::<DeskAccess>(v.clone()).is_ok() {
+                continue;
+            }
             self.extra.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -858,13 +883,15 @@ impl ServworksClaims {
     }
 
     pub fn desk_access(&self) -> DeskAccess {
-        if let Some(ref d) = self.desk {
-            return d.clone();
-        }
-        self.extra
+        let mut merged = self
+            .extra
             .get("desk")
             .and_then(|v| serde_json::from_value::<DeskAccess>(v.clone()).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(ref d) = self.desk {
+            merged.merge_or(d);
+        }
+        merged
     }
 
     pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
@@ -1094,6 +1121,74 @@ mod tests {
         };
         assert!(legacy.desk_access().create_project);
         assert!(legacy.desk_access().project_perms(false, "ENG").write);
+
+        let mut merged_legacy = legacy.clone();
+        merged_legacy.merge_or(&extra);
+        assert!(
+            merged_legacy
+                .desk_access()
+                .project_perms(false, "ENG")
+                .write
+        );
+        assert!(
+            merged_legacy
+                .desk_access()
+                .project_perms(false, "DESK")
+                .read
+        );
+        assert!(!merged_legacy.extra.contains_key("desk"));
+    }
+
+    #[test]
+    fn pattern_covered_by_rejects_double_star_under_literal_slash() {
+        assert!(!pattern_covered_by("*", "**", true));
+        assert!(!pattern_covered_by("team/*", "team/**", true));
+        assert!(!pattern_covered_by("a*", "a**", true));
+        assert!(pattern_covered_by("**", "**", true));
+        assert!(pattern_covered_by("team/**", "team/**", true));
+    }
+
+    #[test]
+    fn silo_prefix_subset_enforces_bucket_slash_boundary() {
+        let holder = SiloAccess {
+            create_bucket: false,
+            buckets: BTreeMap::new(),
+            prefixes: BTreeMap::from([(
+                "a*/secret".into(),
+                SiloPrefixPermissions {
+                    read: true,
+                    write: false,
+                    delete: false,
+                },
+            )]),
+        };
+        let escaped = SiloAccess {
+            create_bucket: false,
+            buckets: BTreeMap::new(),
+            prefixes: BTreeMap::from([(
+                "a/b/secret".into(),
+                SiloPrefixPermissions {
+                    read: true,
+                    write: false,
+                    delete: false,
+                },
+            )]),
+        };
+        assert!(!holder.is_subset_of(false, &escaped));
+
+        let valid = SiloAccess {
+            create_bucket: false,
+            buckets: BTreeMap::new(),
+            prefixes: BTreeMap::from([(
+                "alpha/secret".into(),
+                SiloPrefixPermissions {
+                    read: true,
+                    write: false,
+                    delete: false,
+                },
+            )]),
+        };
+        assert!(holder.is_subset_of(false, &valid));
     }
 }
 

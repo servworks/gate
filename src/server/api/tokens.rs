@@ -96,8 +96,13 @@ async fn create_token(
     identity: Identity,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    identity.require(GatePermission::TokensWrite)?;
+    let caller_sub = identity.require(GatePermission::TokensWrite)?;
     if !identity.admin {
+        if req.sub != caller_sub {
+            return Err(ApiError::Forbidden(
+                "only admins may mint tokens for another subject".into(),
+            ));
+        }
         if req.claims.admin || req.claims.gate_access().admin {
             return Err(ApiError::Forbidden(
                 "only admins may mint admin tokens".into(),
@@ -124,21 +129,54 @@ async fn create_token(
         (Duration::from_secs(3600), Duration::from_secs(30 * 86400)),
         |t| (t.default_ttl, t.max_ttl),
     );
-    let ttl = match req.ttl_seconds {
+    let mut ttl = match req.ttl_seconds {
         Some(s) if s > 0 => Duration::from_secs(s).min(max_ttl),
         Some(_) => return Err(ApiError::BadRequest("ttl_seconds must be > 0".into())),
-        None => default_ttl,
+        None => default_ttl.min(max_ttl),
     };
+    if !identity.admin
+        && let Some(exp) = identity.exp
+    {
+        let now = oath::token::unix_now();
+        let rem = exp.saturating_sub(now);
+        if rem == 0 {
+            return Err(ApiError::Unauthorized("caller token has expired".into()));
+        }
+        ttl = ttl.min(Duration::from_secs(rem));
+    }
     let audiences = if req.audiences.is_empty() {
+        if !identity.admin {
+            let holds_gate =
+                identity.audiences.is_empty() || identity.audiences.iter().any(|a| a == "gate");
+            if !holds_gate {
+                return Err(ApiError::Forbidden(
+                    "caller does not hold audience \"gate\"".into(),
+                ));
+            }
+        }
         vec!["gate".into()]
     } else {
+        if !identity.admin {
+            for a in &req.audiences {
+                let ok = if identity.audiences.is_empty() {
+                    a == "gate"
+                } else {
+                    identity.audiences.iter().any(|allowed| allowed == a)
+                };
+                if !ok {
+                    return Err(ApiError::Forbidden(format!(
+                        "audience {a:?} not permitted for caller"
+                    )));
+                }
+            }
+        }
         req.audiences
     };
     let name = req.name.unwrap_or_else(|| "api-token".into());
     let (encoded, claims, used_alg) = verifier
         .issue(req.sub.clone(), ttl, audiences.clone(), req.claims, alg)
         .map_err(ApiError::Internal)?;
-    tokens::insert(
+    tokens::insert_with_parent(
         &state.db,
         &claims.jti,
         &name,
@@ -146,6 +184,7 @@ async fn create_token(
         used_alg.as_str(),
         &audiences,
         claims.exp as i64,
+        identity.jti.as_deref(),
     )
     .await
     .map_err(ApiError::Internal)?;
@@ -186,16 +225,16 @@ async fn revoke_token(
             }
         }
     }
-    tokens::revoke(&state.db, &jti)
+    let revoked = tokens::revoke(&state.db, &jti)
         .await
         .map_err(ApiError::Internal)?;
     state
         .metrics
         .tokens_revoked_total
-        .fetch_add(1, Ordering::Relaxed);
-    let subject = existing.as_ref().map(|r| r.subject.clone());
-    let expires_at = existing.as_ref().map(|r| r.expires_at);
-    state.dispatch_revocation_webhooks(jti, subject, expires_at);
+        .fetch_add(revoked.len() as u64, Ordering::Relaxed);
+    for (rev_jti, subject, expires_at) in revoked {
+        state.dispatch_revocation_webhooks(rev_jti, subject, expires_at);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

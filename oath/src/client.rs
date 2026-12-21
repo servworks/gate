@@ -129,9 +129,13 @@ impl ClientApp {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientConfig {
-    #[serde(default)]
+    #[serde(default, alias = "default-server")]
     pub default_server: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "credential-helper",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_helper: Option<CredentialHelperConfig>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerProfile>,
@@ -187,15 +191,23 @@ pub struct ServerProfile {
     pub url: Url,
     #[serde(default, skip_serializing)]
     pub token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "token-file", skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "credential-helper",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_helper: Option<CredentialHelperConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "credential-key",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_key: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "insecure-http", skip_serializing_if = "is_false")]
     pub insecure_http: bool,
 }
 
@@ -306,25 +318,29 @@ impl ServerProfile {
                 {
                     return Ok(Some(subject_token));
                 }
-                if let Ok(Some(cached)) = get_cached_exchanged_token(iss, audience) {
+                if let Ok(Some(cached)) = get_cached_exchanged_token(iss, audience, &subject_token)
+                {
                     return Ok(Some(cached));
                 }
                 let exchange_url =
                     format!("{}/api/v1/auth/token-exchange", iss.trim_end_matches('/'));
+                let parsed_exchange = Url::parse(&exchange_url)
+                    .with_context(|| format!("invalid issuer exchange URL {exchange_url:?}"))?;
+                validate_server_url(&parsed_exchange, self.insecure_http)?;
                 let exchanger = TokenExchanger::new(
                     exchange_url,
                     subject_token.clone(),
                     audience.to_owned(),
                     Some(900),
                 )?;
-                match exchanger.get_token().await {
-                    Ok(exchanged) => {
-                        let (exp, _) = decode_jwt_exp_sub(&exchanged);
-                        let _ = put_cached_exchanged_token(iss, audience, &exchanged, exp);
-                        return Ok(Some(exchanged));
-                    }
-                    Err(_) => return Ok(Some(subject_token)),
+                let exchanged = exchanger.get_token().await.with_context(|| {
+                    format!("exchanging Gate SSO token for audience {audience:?}")
+                })?;
+                if let (Some(exp), _) = decode_jwt_exp_sub(&exchanged) {
+                    let _ =
+                        put_cached_exchanged_token(iss, audience, &subject_token, &exchanged, exp);
                 }
+                return Ok(Some(exchanged));
             }
         }
         Ok(None)
@@ -403,7 +419,7 @@ impl OathSessionStore {
                 subject,
             },
         );
-        save_toml_atomic_0600(path, &store)
+        save_secret_toml_atomic_0600(path, &store)
     }
 
     pub fn remove_session(path: &Path, issuer: &str) -> Result<bool> {
@@ -416,7 +432,7 @@ impl OathSessionStore {
             | store.issuers.remove(key).is_some()
             | store.issuers.remove(&format!("{key}/")).is_some();
         if removed {
-            save_toml_atomic_0600(path, &store)?;
+            save_secret_toml_atomic_0600(path, &store)?;
         }
         Ok(removed)
     }
@@ -434,6 +450,7 @@ impl OathSessionStore {
     pub fn save_default_jwt(issuer_url: &str, token: &str) -> Result<()> {
         let path = Self::default_path()?;
         let (exp, sub) = decode_jwt_exp_sub(token);
+        let exp = exp.unwrap_or_else(|| unix_now().saturating_add(86_400));
         Self::save_session(
             &path,
             issuer_url.trim_end_matches('/'),
@@ -444,25 +461,32 @@ impl OathSessionStore {
     }
 }
 
-pub(crate) fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
+pub(crate) fn decode_jwt_exp_sub(token: &str) -> (Option<u64>, Option<String>) {
     let Some(payload_b64) = token.split('.').nth(1) else {
-        return (unix_now().saturating_add(86_400), None);
+        return (None, None);
     };
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
-        return (unix_now().saturating_add(86_400), None);
+        return (None, None);
     };
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return (unix_now().saturating_add(86_400), None);
+        return (None, None);
     };
-    let exp = val
-        .get("exp")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| unix_now().saturating_add(86_400));
+    let exp = val.get("exp").and_then(Value::as_u64);
     let sub = val
         .get("sub")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     (exp, sub)
+}
+
+pub(crate) fn decode_jwt_jti(token: &str) -> Option<String> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+    val.get("jti")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// RFC 8693 token-exchange client with in-memory TTL caching (refreshes at 80% TTL).
@@ -545,10 +569,70 @@ impl TokenExchanger {
             .or_else(|| val["expires_in"].as_u64().map(|s| now.saturating_add(s)))
             .unwrap_or_else(|| now.saturating_add(300));
         let ttl = expires_at.saturating_sub(now);
-        let refresh_at = now.saturating_add((ttl * 4) / 5);
+        let refresh_at = now.saturating_add(ttl.saturating_mul(4) / 5);
         *self.cached.write().await = Some((token.clone(), refresh_at));
         Ok(token)
     }
+}
+
+pub(crate) fn save_secret_bytes_atomic_0600(path: &Path, body: &[u8]) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write secret through symlink {}",
+            path.display()
+        );
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write secret under symlinked directory {}",
+            parent.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !parent.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("creating secret dir {}", parent.display()))?;
+        } else {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("setting 0700 on secret dir {}", parent.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating secret dir {}", parent.display()))?;
+    }
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp secret file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persisting {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+pub(crate) fn save_secret_toml_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let body = toml::to_string_pretty(value).context("serializing secret TOML")?;
+    save_secret_bytes_atomic_0600(path, body.as_bytes())
 }
 
 pub(crate) fn save_toml_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -656,7 +740,44 @@ impl ClientConfig {
         Ok(cfg)
     }
 
+    pub fn migrate_inline_tokens(&self, app_name: &str) -> Result<Vec<String>> {
+        let mut migrated = Vec::new();
+        for (name, prof) in &self.servers {
+            if let Some(ref tok) = prof.token {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    let helper = prof
+                        .credential_helper
+                        .as_ref()
+                        .or(self.credential_helper.as_ref());
+                    let store = CredentialStore::new(helper);
+                    store.set_profile_token(
+                        app_name,
+                        name,
+                        prof.credential_key.as_deref(),
+                        trimmed,
+                        Some(prof.url.as_str()),
+                    )?;
+                    migrated.push(name.clone());
+                }
+            }
+        }
+        Ok(migrated)
+    }
+
+    pub fn save_for(&self, app: ClientApp, path: &Path) -> Result<()> {
+        self.migrate_inline_tokens(app.name)?;
+        save_toml_atomic_0600(path, self)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
+        let inferred_app = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && !s.starts_with('.'))
+            .unwrap_or("oath");
+        self.migrate_inline_tokens(inferred_app)?;
         save_toml_atomic_0600(path, self)
     }
 
@@ -800,6 +921,15 @@ impl ApiClient {
         Ok(Self {
             base_url: profile.url.clone(),
             token: profile.resolved_token()?,
+            http,
+        })
+    }
+
+    pub fn from_token(base_url: Url, token: Option<String>) -> Result<Self> {
+        let http = build_http_client(Duration::from_secs(60))?;
+        Ok(Self {
+            base_url,
+            token,
             http,
         })
     }
@@ -999,28 +1129,54 @@ pub async fn run_web_login(base_url: &Url) -> Result<String> {
     eprintln!("Open this URL in your browser to authenticate:\n  {login_url}");
     let _ = Command::new("xdg-open").arg(login_url.as_str()).spawn();
 
-    let (mut stream, _) = listener.accept().await?;
-    let mut buf = vec![0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req_line = String::from_utf8_lossy(&buf[..n]);
-    let target = req_line
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .ok_or_else(|| anyhow!("malformed callback HTTP request"))?;
-    let parsed = Url::parse(&format!("http://127.0.0.1{target}"))?;
-    let mut code = None;
-    let mut returned_state = None;
-    for (k, v) in parsed.query_pairs() {
-        if k == "code" {
-            code = Some(v.into_owned());
-        } else if k == "state" {
-            returned_state = Some(v.into_owned());
+    let (code, returned_state) = tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 4096];
+            let n = match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => continue,
+                Ok(n) => n,
+            };
+            let req_line = String::from_utf8_lossy(&buf[..n]);
+            let Some(target) = req_line
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+            else {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            };
+            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            };
+            if parsed.path() != "/callback" {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNot Found\n")
+                    .await;
+                continue;
+            }
+            let mut code = None;
+            let mut returned_state = None;
+            for (k, v) in parsed.query_pairs() {
+                if k == "code" {
+                    code = Some(v.into_owned());
+                } else if k == "state" {
+                    returned_state = Some(v.into_owned());
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAuthenticated. You may close this tab.\n")
+                .await;
+            break Ok::<_, anyhow::Error>((code, returned_state));
         }
-    }
-    let _ = stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAuthenticated. You may close this tab.\n")
-        .await;
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for browser login callback"))??;
 
     let code = code.ok_or_else(|| anyhow!("missing code in callback"))?;
     let state_ok = returned_state.as_deref().is_some_and(|s| {
@@ -1071,7 +1227,15 @@ pub async fn run_ssh_login(
     let challenge = ch_val["challenge"]
         .as_str()
         .ok_or_else(|| anyhow!("missing challenge"))?;
-    let namespace = ch_val["namespace"].as_str().unwrap_or(default_namespace);
+    let namespace = match ch_val["namespace"].as_str() {
+        Some(ns) if ns != default_namespace => {
+            bail!(
+                "server returned unexpected SSH signing namespace {ns:?} (expected {default_namespace:?})"
+            );
+        }
+        Some(ns) => ns,
+        None => default_namespace,
+    };
 
     let msg_path = tmp.path().join("challenge.txt");
     fs::write(&msg_path, challenge.as_bytes())?;
@@ -1295,9 +1459,16 @@ mod tests {
     fn config_roundtrip_atomic_0600_and_symlink() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
+        let _g = crate::credentials::tests::ENV_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("real.toml");
-        let link = dir.path().join("config.toml");
+        let state_dir = dir.path().join("state");
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", &state_dir);
+        }
+        let app_dir = dir.path().join("gate");
+        fs::create_dir_all(&app_dir).unwrap();
+        let target = app_dir.join("real.toml");
+        let link = app_dir.join("config.toml");
         symlink(&target, &link).unwrap();
 
         let mut cfg = ClientConfig::default();
@@ -1330,6 +1501,67 @@ mod tests {
         );
         let raw = fs::read_to_string(&target).unwrap();
         assert!(!raw.contains("tok123"));
+
+        let store = CredentialStore::new(None);
+        assert_eq!(
+            store
+                .get_profile_token("gate", "local", None)
+                .unwrap()
+                .as_deref(),
+            Some("tok123"),
+            "legacy inline token must be migrated to CredentialStore before save"
+        );
+    }
+
+    #[test]
+    fn client_config_accepts_kebab_case_and_shorthand_helper() {
+        let raw = r#"
+default-server = "prod"
+credential-helper = "oslo"
+
+[servers.prod]
+url = "https://gate.example"
+token-file = "/tmp/tok"
+credential-key = "my.key"
+insecure-http = true
+"#;
+        let cfg: ClientConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.default_server.as_deref(), Some("prod"));
+        assert_eq!(
+            cfg.credential_helper,
+            Some(CredentialHelperConfig::Oslo { store: None })
+        );
+        let p = &cfg.servers["prod"];
+        assert_eq!(p.token_file.as_deref(), Some(Path::new("/tmp/tok")));
+        assert_eq!(p.credential_key.as_deref(), Some("my.key"));
+        assert!(p.insecure_http);
+    }
+
+    #[test]
+    fn secret_save_rejects_symlinks_and_enforces_0700_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("secrets");
+            fs::create_dir(&sub).unwrap();
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let target = sub.join("tokens.toml");
+            save_secret_bytes_atomic_0600(&target, b"hello = 1\n").unwrap();
+            assert_eq!(
+                fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let link = sub.join("link.toml");
+            symlink(&target, &link).unwrap();
+            assert!(save_secret_bytes_atomic_0600(&link, b"nope").is_err());
+        }
     }
 
     #[test]

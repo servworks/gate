@@ -70,14 +70,17 @@ pub enum TokenAdminCommand {
         name: String,
     },
     /// List recorded tokens in the ledger
+    #[command(alias = "ls")]
     List,
     /// Revoke a token by jti (upserts tombstone if minted externally)
+    #[command(alias = "rm")]
     Revoke { jti: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum PolicyAdminCommand {
     /// List all group policies
+    #[command(alias = "ls")]
     List,
     /// Upsert a group policy from a JSON claims file or inline JSON
     Set {
@@ -92,6 +95,7 @@ pub enum PolicyAdminCommand {
         claims_json: Option<String>,
     },
     /// Delete a group policy
+    #[command(alias = "rm")]
     Delete { group: String },
 }
 
@@ -241,7 +245,7 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                             r.name.as_str(),
                             r.alg.as_str(),
                             &r.expires_at.to_string(),
-                            if r.revoked_at.is_some() { "yes" } else { "no" },
+                            if r.revoked { "yes" } else { "no" },
                         ]);
                     }
                     t.print(fmt);
@@ -249,8 +253,7 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
             }
             TokenAdminCommand::Revoke { jti } => {
                 let db = DbPool::connect(&cfg.database.url).await?;
-                let existing = tokens::get(&db, &jti).await?;
-                tokens::revoke(&db, &jti).await?;
+                let revoked = tokens::revoke(&db, &jti).await?;
                 if !cfg.revocation.webhooks.is_empty() {
                     let mut webhooks = Vec::with_capacity(cfg.revocation.webhooks.len());
                     for wh in &cfg.revocation.webhooks {
@@ -278,20 +281,28 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                         .redirect(reqwest::redirect::Policy::none())
                         .timeout(Duration::from_secs(5))
                         .build()?;
-                    let subject = existing.as_ref().map(|r| r.subject.clone());
-                    let expires_at = existing.as_ref().map(|r| r.expires_at);
-                    crate::server::deliver_revocation_webhooks(
-                        &client,
-                        &webhooks,
-                        jti.clone(),
-                        subject,
-                        expires_at,
-                    )
-                    .await;
+                    for (rev_jti, subject, expires_at) in &revoked {
+                        crate::server::deliver_revocation_webhooks(
+                            &client,
+                            &webhooks,
+                            rev_jti.clone(),
+                            subject.clone(),
+                            *expires_at,
+                        )
+                        .await;
+                    }
                 }
-                let out = json!({ "revoked": jti });
+                let cascaded: Vec<String> = revoked.into_iter().map(|(id, _, _)| id).collect();
+                let out = json!({
+                    "revoked": jti,
+                    "revoked_jtis": cascaded,
+                    "revoked_count": cascaded.len(),
+                });
                 emit_output(global, &out, |fmt| {
-                    print_kv(&[("Revoked", jti)], fmt);
+                    print_kv(
+                        &[("Revoked", jti), ("Count", cascaded.len().to_string())],
+                        fmt,
+                    );
                 })
             }
         },
@@ -351,8 +362,10 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
             DbAdminCommand::Migrate => {
                 let db = DbPool::connect(&cfg.database.url).await?;
                 db.migrate().await?;
-                eprintln!("Database migrations applied");
-                Ok(())
+                let out = json!({ "migrated": true, "database": cfg.database.url });
+                emit_output(global, &out, |fmt| {
+                    print_kv(&[("Database", "migrations applied".into())], fmt);
+                })
             }
             DbAdminCommand::Backup {
                 out,
@@ -375,8 +388,19 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                 std::fs::copy(sqlite_path, &out).with_context(|| {
                     format!("copying sqlite db {sqlite_path} to {}", out.display())
                 })?;
-                maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
-                Ok(())
+                let uploaded =
+                    maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
+                let val = json!({
+                    "out": out.display().to_string(),
+                    "uploaded": uploaded,
+                });
+                emit_output(global, &val, |fmt| {
+                    let mut rows = vec![("Backup", out.display().to_string())];
+                    if let Some(ref u) = uploaded {
+                        rows.push(("Uploaded", u.clone()));
+                    }
+                    print_kv(&rows, fmt);
+                })
             }
             DbAdminCommand::VerifyBackup { s3_key, s3_url } => {
                 let mut s3 = cfg
@@ -393,8 +417,17 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                     s3_key.ok_or_else(|| anyhow!("specify --s3-key or --s3-url"))?
                 };
                 let size = crate::server::backup::verify_s3_backup(&s3, &key).await?;
-                println!("Verified backup {key} ({size} bytes)");
-                Ok(())
+                let val = json!({ "key": key, "bytes": size, "verified": true });
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Key", key.clone()),
+                            ("Bytes", size.to_string()),
+                            ("Verified", "true".into()),
+                        ],
+                        fmt,
+                    );
+                })
             }
         },
         AdminCommand::Kanidm { command } => {
@@ -407,12 +440,24 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
             match command {
                 KanidmAdminCommand::Verify => {
                     kanidmd_core::verify_server_core(&kcfg).await;
+                    let val = json!({ "action": "verify", "status": "ok" });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(&[("Kanidm", "verified".into())], fmt);
+                    })
                 }
                 KanidmAdminCommand::Reindex => {
                     kanidmd_core::reindex_server_core(&kcfg).await;
+                    let val = json!({ "action": "reindex", "status": "ok" });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(&[("Kanidm", "reindexed".into())], fmt);
+                    })
                 }
                 KanidmAdminCommand::Vacuum => {
                     kanidmd_core::vacuum_server_core(&kcfg);
+                    let val = json!({ "action": "vacuum", "status": "ok" });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(&[("Kanidm", "vacuumed".into())], fmt);
+                    })
                 }
                 KanidmAdminCommand::Backup {
                     out,
@@ -420,21 +465,46 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                     s3_url,
                 } => {
                     kanidmd_core::backup_server_core(&kcfg, Some(&out));
-                    maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
+                    let uploaded =
+                        maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref())
+                            .await?;
+                    let val = json!({
+                        "action": "backup",
+                        "out": out.display().to_string(),
+                        "uploaded": uploaded,
+                    });
+                    emit_output(global, &val, |fmt| {
+                        let mut rows = vec![("Backup", out.display().to_string())];
+                        if let Some(ref u) = uploaded {
+                            rows.push(("Uploaded", u.clone()));
+                        }
+                        print_kv(&rows, fmt);
+                    })
                 }
                 KanidmAdminCommand::Restore { input } => {
                     kanidmd_core::restore_server_core(&kcfg, &input).await;
+                    let val = json!({
+                        "action": "restore",
+                        "input": input.display().to_string(),
+                        "status": "ok",
+                    });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(&[("Restored", input.display().to_string())], fmt);
+                    })
                 }
                 KanidmAdminCommand::RecoverAccount { name } => {
                     let password = recover_account_via_socket(&kcfg.adminbindpath, &name).await?;
                     let out = json!({ "account": name, "password": password });
-                    emit_output(global, &out, |_| println!("{password}"))?;
+                    emit_output(global, &out, |_| println!("{password}"))
                 }
                 KanidmAdminCommand::DomainRename => {
                     kanidmd_core::domain_rename_core(&kcfg).await;
+                    let val = json!({ "action": "domain-rename", "status": "ok" });
+                    emit_output(global, &val, |fmt| {
+                        print_kv(&[("Kanidm", "domain renamed".into())], fmt);
+                    })
                 }
             }
-            Ok(())
         }
     }
 }
@@ -444,9 +514,9 @@ async fn maybe_upload_backup(
     out: &std::path::Path,
     s3_key: Option<&str>,
     s3_url: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if s3_key.is_none() && s3_url.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let mut s3 = cfg
         .backup
@@ -458,12 +528,13 @@ async fn maybe_upload_backup(
         s3.bucket = bucket;
         s3.prefix.clear();
         parsed_key
+    } else if let Some(k) = s3_key {
+        k.to_owned()
     } else {
-        s3_key.unwrap().to_owned()
+        return Ok(None);
     };
     let url = crate::server::backup::upload_backup_file(&s3, out, &key).await?;
-    eprintln!("Uploaded backup to {url}");
-    Ok(())
+    Ok(Some(url))
 }
 
 async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<String> {
@@ -498,8 +569,8 @@ async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<Strin
 
 fn run_token_rotate(global: &GlobalArgs, out: &std::path::Path) -> Result<()> {
     let (seed, pk) = generate_mldsa65_keypair_b64();
-    write_secret_file(out, &seed)?;
-    let pub_path = out.with_extension("pub");
+    oath::token::write_secret_file(out, &seed)?;
+    let pub_path = oath::token::pubkey_path_for(out);
     std::fs::write(&pub_path, format!("{pk}\n"))
         .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
     let val = json!({
@@ -523,21 +594,29 @@ fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) ->
         TokenAlg::Hs512 => {
             let key = generate_hs512_key_b64();
             if let Some(ref path) = out {
-                write_secret_file(path, &key)?;
+                oath::token::write_secret_file(path, &key)?;
                 let val = json!({ "alg": "HS512", "path": path.display().to_string() });
-                emit_output(global, &val, |_| {
-                    eprintln!("Wrote secret to {}", path.display())
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Algorithm", "HS512".into()),
+                            ("Secret", path.display().to_string()),
+                        ],
+                        fmt,
+                    );
                 })
             } else {
                 let val = json!({ "alg": "HS512", "key": key });
-                emit_output(global, &val, |_| println!("{key}"))
+                emit_output(global, &val, |fmt| {
+                    print_kv(&[("Algorithm", "HS512".into()), ("Key", key.clone())], fmt);
+                })
             }
         }
         TokenAlg::MlDsa65 => {
             let (seed, pk) = generate_mldsa65_keypair_b64();
             if let Some(ref path) = out {
-                write_secret_file(path, &seed)?;
-                let pub_path = path.with_extension("pub");
+                oath::token::write_secret_file(path, &seed)?;
+                let pub_path = oath::token::pubkey_path_for(path);
                 std::fs::write(&pub_path, format!("{pk}\n"))
                     .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
                 let val = json!({
@@ -546,11 +625,14 @@ fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) ->
                     "pubkey_path": pub_path.display().to_string(),
                     "public_key": pk,
                 });
-                emit_output(global, &val, |_| {
-                    eprintln!(
-                        "Wrote private seed to {} and public key to {}",
-                        path.display(),
-                        pub_path.display()
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Algorithm", "ML-DSA-65".into()),
+                            ("Secret", path.display().to_string()),
+                            ("Pubkey", pub_path.display().to_string()),
+                        ],
+                        fmt,
                     );
                 })
             } else {
@@ -559,8 +641,15 @@ fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) ->
                     "seed": seed,
                     "public_key": pk,
                 });
-                emit_output(global, &val, |_| {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Algorithm", "ML-DSA-65".into()),
+                            ("Seed", seed.clone()),
+                            ("Public Key", pk.clone()),
+                        ],
+                        fmt,
+                    );
                 })
             }
         }
@@ -568,8 +657,4 @@ fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) ->
             anyhow::bail!("HS256 is legacy verify-only; generate HS512 or ML-DSA-65 keys instead")
         }
     }
-}
-
-fn write_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
-    oath::token::write_secret_file(path, &format!("{content}\n"))
 }

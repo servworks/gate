@@ -110,6 +110,12 @@ pub async fn authenticate_bearer(state: &AppState, token: &str) -> Result<Identi
             }
             JtiStatus::Active | JtiStatus::Unknown => {}
         }
+        if tokens::is_revoked_chain(&state.db, &claims.jti)
+            .await
+            .map_err(ApiError::Internal)?
+        {
+            return Err(ApiError::Unauthorized("token has been revoked".into()));
+        }
     }
 
     let audiences = claims.aud.as_ref().map(|a| a.to_vec()).unwrap_or_default();

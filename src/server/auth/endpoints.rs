@@ -17,7 +17,7 @@ use crate::server::{
     db::{
         policies,
         ssh_keys::{self, StoredScope},
-        tokens::{self, JtiStatus},
+        tokens,
     },
     token::{ServworksClaims, TokenAlg},
 };
@@ -57,14 +57,18 @@ async fn auth_services(State(state): State<AppState>) -> Json<Value> {
     );
     for wh in &state.config.revocation.webhooks {
         if let Ok(u) = url::Url::parse(&wh.url)
-            && let Some(host) = u.host_str()
+            && u.scheme() == "https"
+            && let Some(url::Host::Domain(host)) = u.host()
+            && !host.eq_ignore_ascii_case("localhost")
         {
             let svc_origin = match u.port() {
-                Some(p) => format!("{}://{host}:{p}", u.scheme()),
-                None => format!("{}://{host}", u.scheme()),
+                Some(p) => format!("https://{host}:{p}"),
+                None => format!("https://{host}"),
             };
             let key = host.split('.').next().unwrap_or(host);
-            services.insert(key.to_owned(), Value::String(svc_origin));
+            if !key.is_empty() {
+                services.insert(key.to_owned(), Value::String(svc_origin));
+            }
         }
     }
     Json(json!({
@@ -166,6 +170,15 @@ async fn cli_exchange(
         .auth_flows
         .consume_web_code(&req.code, &req.state)
         .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
+    if let Some(ref pjti) = pending.scope.parent_jti
+        && tokens::is_revoked_chain(&state.db, pjti)
+            .await
+            .map_err(ApiError::Internal)?
+    {
+        return Err(ApiError::Unauthorized(
+            "parent session has been revoked".into(),
+        ));
+    }
     mint_token_response(&state, &pending.sub, "cli-web", pending.scope, None, None).await
 }
 
@@ -199,6 +212,11 @@ async fn add_ssh_key(
 
     let audiences = match req.audiences {
         Some(requested) => {
+            if requested.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "audiences must be non-empty when specified".into(),
+                ));
+            }
             if !identity.admin {
                 let allowed = |a: &String| {
                     if identity.audiences.is_empty() {
@@ -386,18 +404,21 @@ async fn ssh_verify(
     }
 
     if let Some(ref pjti) = rec.scope.parent_jti
-        && matches!(
-            tokens::status(&state.db, pjti)
-                .await
-                .map_err(ApiError::Internal)?,
-            JtiStatus::Revoked
-        )
+        && tokens::is_revoked_chain(&state.db, pjti)
+            .await
+            .map_err(ApiError::Internal)?
     {
         return Err(ApiError::Unauthorized(
             "parent session for SSH key has been revoked".into(),
         ));
     }
 
+    let default_ttl = state
+        .config
+        .auth
+        .token
+        .as_ref()
+        .map_or(Duration::from_secs(3600), |t| t.default_ttl);
     let now = oath::token::unix_now();
     let ttl_cap = if let Some(exp) = rec.scope.expires_at {
         let rem = exp.saturating_sub(now);
@@ -406,9 +427,9 @@ async fn ssh_verify(
                 "SSH key parent session expired".into(),
             ));
         }
-        Some(Duration::from_secs(rem))
+        Some(default_ttl.min(Duration::from_secs(rem)))
     } else {
-        None
+        Some(default_ttl)
     };
 
     let mut effective_scope = rec.scope.clone();
@@ -426,12 +447,19 @@ async fn ssh_verify(
         effective_scope.admin = rec.scope.admin && live_admin;
         effective_scope.claims.admin = effective_scope.admin;
         if !live_admin && !pol_claims.is_subset_of(false, &rec.scope.claims) {
-            effective_scope.claims = pol_claims;
+            return Err(ApiError::Forbidden(
+                "SSH key permissions exceed current group policy".into(),
+            ));
         }
-        if !live_admin && !pol_auds.is_empty() && !effective_scope.audiences.is_empty() {
+        if !live_admin {
             effective_scope
                 .audiences
                 .retain(|a| pol_auds.iter().any(|p| p == a));
+            if effective_scope.audiences.is_empty() {
+                return Err(ApiError::Forbidden(
+                    "SSH key audiences exceed current group policy".into(),
+                ));
+            }
         }
     }
 
@@ -563,6 +591,11 @@ async fn mint_session_token(
 
     let audiences = match req.audiences {
         Some(req_auds) => {
+            if req_auds.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "audiences must be non-empty when specified".into(),
+                ));
+            }
             if !identity.admin {
                 for a in &req_auds {
                     let ok = if identity.audiences.is_empty() {
@@ -841,14 +874,19 @@ async fn mint_token_response(
         .token_verifier
         .as_ref()
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("token signer is not configured")))?;
-    let ttl = ttl_override.unwrap_or_else(|| {
-        state
-            .config
-            .auth
-            .token
-            .as_ref()
-            .map_or(Duration::from_secs(3600), |t| t.default_ttl)
-    });
+    let (default_ttl, max_ttl) = state.config.auth.token.as_ref().map_or(
+        (Duration::from_secs(3600), Duration::from_secs(30 * 86400)),
+        |t| (t.default_ttl, t.max_ttl),
+    );
+    let mut ttl = ttl_override.unwrap_or(default_ttl).min(max_ttl);
+    if let Some(exp) = scope.expires_at {
+        let now = oath::token::unix_now();
+        let rem = exp.saturating_sub(now);
+        if rem == 0 {
+            return Err(ApiError::Unauthorized("parent session has expired".into()));
+        }
+        ttl = ttl.min(Duration::from_secs(rem));
+    }
     scope.claims.admin |= scope.admin;
     let audiences = if scope.audiences.is_empty() {
         vec!["gate".into()]
@@ -864,7 +902,7 @@ async fn mint_token_response(
             alg_override,
         )
         .map_err(ApiError::Internal)?;
-    tokens::insert(
+    tokens::insert_with_parent(
         &state.db,
         &claims.jti,
         name,
@@ -872,6 +910,7 @@ async fn mint_token_response(
         alg.as_str(),
         &audiences,
         claims.exp as i64,
+        scope.parent_jti.as_deref(),
     )
     .await
     .map_err(ApiError::Internal)?;
@@ -948,8 +987,41 @@ fn narrow_claims_readonly(claims: &mut ServworksClaims) {
     if let Some(ref mut d) = claims.desk {
         d.create_project = false;
         for p in d.projects.values_mut() {
+            p.triage = false;
             p.write = false;
             p.admin = false;
         }
+    }
+    claims.extra.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn narrow_claims_readonly_clears_triage_and_extra() {
+        let mut claims = ServworksClaims {
+            admin: true,
+            desk: Some(oath::claims::DeskAccess {
+                create_project: true,
+                projects: BTreeMap::from([(
+                    "ENG".into(),
+                    oath::claims::DeskProjectPermissions::full(),
+                )]),
+            }),
+            extra: BTreeMap::from([("custom".into(), json!({"write": true}))]),
+            ..Default::default()
+        };
+        narrow_claims_readonly(&mut claims);
+        assert!(!claims.admin);
+        let d = claims.desk.as_ref().unwrap();
+        assert!(!d.create_project);
+        assert!(d.projects["ENG"].read);
+        assert!(!d.projects["ENG"].triage);
+        assert!(!d.projects["ENG"].write);
+        assert!(!d.projects["ENG"].admin);
+        assert!(claims.extra.is_empty());
     }
 }

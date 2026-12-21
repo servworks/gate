@@ -63,6 +63,41 @@ struct UpsertPolicyRequest {
     claims: ServworksClaims,
 }
 
+fn check_policy_covered_by(
+    identity: &Identity,
+    admin: bool,
+    audiences: &[String],
+    claims: &ServworksClaims,
+    action: &str,
+) -> Result<(), ApiError> {
+    if identity.admin {
+        return Ok(());
+    }
+    if admin || claims.admin || claims.gate_access().admin {
+        return Err(ApiError::Forbidden(format!(
+            "only admins may {action} admin group policies"
+        )));
+    }
+    if !identity.claims.is_subset_of(false, claims) {
+        return Err(ApiError::Forbidden(format!(
+            "cannot {action} policy with claims exceeding caller permissions"
+        )));
+    }
+    for a in audiences {
+        let ok = if identity.audiences.is_empty() {
+            a == "gate"
+        } else {
+            identity.audiences.iter().any(|allowed| allowed == a)
+        };
+        if !ok {
+            return Err(ApiError::Forbidden(format!(
+                "cannot {action} policy with audience {a:?} exceeding caller audiences"
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn upsert_policy(
     State(state): State<AppState>,
     identity: Identity,
@@ -70,21 +105,28 @@ async fn upsert_policy(
     Json(req): Json<UpsertPolicyRequest>,
 ) -> Result<Json<Value>, ApiError> {
     identity.require(GatePermission::PoliciesWrite)?;
-    if !identity.admin {
-        if req.admin || req.claims.admin || req.claims.gate_access().admin {
-            return Err(ApiError::Forbidden(
-                "only admins may grant admin in group policies".into(),
-            ));
-        }
-        if !identity.claims.is_subset_of(false, &req.claims) {
-            return Err(ApiError::Forbidden(
-                "requested policy claims exceed caller permissions".into(),
-            ));
-        }
-    }
     let group_trimmed = group.trim();
     if group_trimmed.is_empty() || group_trimmed.len() > 128 {
         return Err(ApiError::BadRequest("invalid group name".into()));
+    }
+    check_policy_covered_by(
+        &identity,
+        req.admin,
+        &req.audiences,
+        &req.claims,
+        "create or update",
+    )?;
+    if let Some(existing) = policies::get(&state.db, group_trimmed)
+        .await
+        .map_err(ApiError::Internal)?
+    {
+        check_policy_covered_by(
+            &identity,
+            existing.admin,
+            &existing.audiences,
+            &existing.claims,
+            "modify",
+        )?;
     }
     let row = policies::upsert(
         &state.db,
@@ -107,11 +149,21 @@ async fn delete_policy(
     Path(group): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     identity.require(GatePermission::PoliciesWrite)?;
-    let deleted = policies::delete(&state.db, &group)
+    let Some(existing) = policies::get(&state.db, &group)
+        .await
+        .map_err(ApiError::Internal)?
+    else {
+        return Err(ApiError::NotFound("group policy not found".into()));
+    };
+    check_policy_covered_by(
+        &identity,
+        existing.admin,
+        &existing.audiences,
+        &existing.claims,
+        "delete",
+    )?;
+    policies::delete(&state.db, &group)
         .await
         .map_err(ApiError::Internal)?;
-    if !deleted {
-        return Err(ApiError::NotFound("group policy not found".into()));
-    }
     Ok(StatusCode::NO_CONTENT)
 }

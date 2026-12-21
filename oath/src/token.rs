@@ -1,6 +1,7 @@
 use std::{
     fmt,
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -790,29 +791,54 @@ pub fn generate_mldsa65_keypair_b64() -> (String, String) {
     )
 }
 
+pub fn pubkey_path_for(secret_path: &Path) -> PathBuf {
+    let mut os = secret_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
 pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        std::fs::create_dir_all(parent)?;
+        bail!(
+            "refusing to write secret through symlink {}",
+            path.display()
+        );
     }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("creating secret dir {}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating secret dir {}", parent.display()))?;
+        }
+    }
+    let body = format!("{}\n", content.trim_end_matches('\n'));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp secret file in {}", parent.display()))?;
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("creating secret file {}", path.display()))?;
-        f.write_all(format!("{content}\n").as_bytes())?;
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, format!("{content}\n"))?;
-    }
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persisting secret file {}: {}", path.display(), e.error))?;
     Ok(())
 }
 
@@ -1043,5 +1069,31 @@ mod tests {
         assert_eq!(retired.pq_jwks().keys.len(), 1);
         assert!(retired.verify(&old_tok).is_err());
         assert_eq!(retired.verify(&new_tok).unwrap().sub, "bob");
+    }
+
+    #[test]
+    fn write_secret_file_atomic_0600_single_newline_and_no_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("mldsa65.key");
+        write_secret_file(&secret, "secret-data\n\n").unwrap();
+        let raw = std::fs::read_to_string(&secret).unwrap();
+        assert_eq!(raw, "secret-data\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let mode = std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let link = dir.path().join("link.key");
+            symlink(&secret, &link).unwrap();
+            assert!(write_secret_file(&link, "override").is_err());
+        }
+        assert_eq!(
+            pubkey_path_for(Path::new("/etc/gate/mldsa65.key")),
+            PathBuf::from("/etc/gate/mldsa65.key.pub")
+        );
+        assert_eq!(
+            pubkey_path_for(Path::new("/etc/gate/mldsa65")),
+            PathBuf::from("/etc/gate/mldsa65.pub")
+        );
     }
 }

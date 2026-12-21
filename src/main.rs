@@ -27,6 +27,7 @@ use gate::{
 #[command(
     name = "gate",
     version,
+    propagate_version = true,
     about = "Servworks identity provider, post-quantum JWS authority, and forward-auth gateway"
 )]
 struct Cli {
@@ -122,7 +123,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     let g = &cli.global;
     match cli.command {
-        Commands::Serve(args) => serve::run(g.config.clone(), args).await,
+        Commands::Serve(args) => serve::run(g, args).await,
         Commands::Admin { command } => admin::run(g, command).await,
         Commands::Auth { command } => login::run_auth(g, command).await,
         Commands::Policy { command } => {

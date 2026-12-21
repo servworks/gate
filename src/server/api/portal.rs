@@ -93,7 +93,9 @@ async function mintToken() {
     const auds = document.getElementById('mint-aud').value.split(',').map(s => s.trim()).filter(Boolean);
     const ttl = parseInt(document.getElementById('mint-ttl').value, 10) || 3600;
     const name = document.getElementById('mint-name').value.trim() || 'portal-token';
-    const res = await api('POST', '/api/v1/auth/token', { name, audiences: auds, ttl_seconds: ttl });
+    const body = { name, ttl_seconds: ttl };
+    if (auds.length > 0) body.audiences = auds;
+    const res = await api('POST', '/api/v1/auth/token', body);
     document.getElementById('mint-out').textContent = JSON.stringify(res, null, 2);
   } catch (e) { document.getElementById('mint-out').textContent = String(e); }
 }
@@ -125,8 +127,10 @@ async fn portal_page() -> Response {
     resp.headers_mut().insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
         ),
     );
+    resp.headers_mut()
+        .insert("x-frame-options", HeaderValue::from_static("DENY"));
     resp
 }

@@ -6,7 +6,7 @@ use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::{Value, json};
 
 use crate::{
-    client::http::ApiClient,
+    client::{encode_path_segment, http::ApiClient},
     server::token::{ServworksClaims, TokenAlg},
 };
 
@@ -76,10 +76,10 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TokenCommand) -> Res
                             row["name"].as_str().unwrap_or("-"),
                             row["alg"].as_str().unwrap_or("-"),
                             &row["expires_at"].to_string(),
-                            if row["revoked_at"].is_null() {
-                                "no"
-                            } else {
+                            if row["revoked"].as_bool().unwrap_or(false) {
                                 "yes"
+                            } else {
+                                "no"
                             },
                         ]);
                     }
@@ -88,8 +88,17 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TokenCommand) -> Res
             })
         }
         TokenCommand::Show { jti } => {
-            let val = api.get_json(&format!("/api/v1/tokens/{jti}")).await?;
+            let enc = encode_path_segment(&jti);
+            let val = api.get_json(&format!("/api/v1/tokens/{enc}")).await?;
             emit_output(global, &val, |fmt| {
+                let revoked_str = if val["revoked"].as_bool().unwrap_or(false) {
+                    val["revoked_at"]
+                        .as_i64()
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "yes".into())
+                } else {
+                    "no".into()
+                };
                 print_kv(
                     &[
                         ("JTI", val["jti"].as_str().unwrap_or("-").to_owned()),
@@ -97,14 +106,7 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TokenCommand) -> Res
                         ("Name", val["name"].as_str().unwrap_or("-").to_owned()),
                         ("Alg", val["alg"].as_str().unwrap_or("-").to_owned()),
                         ("Expires", val["expires_at"].to_string()),
-                        (
-                            "Revoked",
-                            if val["revoked_at"].is_null() {
-                                "no".into()
-                            } else {
-                                val["revoked_at"].to_string()
-                            },
-                        ),
+                        ("Revoked", revoked_str),
                     ],
                     fmt,
                 );
@@ -190,7 +192,8 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: TokenCommand) -> Res
             })
         }
         TokenCommand::Revoke { jti } => {
-            api.delete(&format!("/api/v1/tokens/{jti}")).await?;
+            let enc = encode_path_segment(&jti);
+            api.delete(&format!("/api/v1/tokens/{enc}")).await?;
             let out = json!({ "revoked": jti });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Revoked", jti)], fmt);

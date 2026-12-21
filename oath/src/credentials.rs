@@ -13,11 +13,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    client::{ClientApp, ClientConfig, decode_jwt_exp_sub, save_toml_atomic_0600},
+    client::{
+        ClientApp, ClientConfig, decode_jwt_exp_sub, save_secret_bytes_atomic_0600,
+        save_secret_toml_atomic_0600,
+    },
     token::unix_now,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CredentialHelperConfig {
     #[default]
@@ -41,6 +44,72 @@ pub enum CredentialHelperConfig {
     },
 }
 
+impl<'de> Deserialize<'de> for CredentialHelperConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "kebab-case")]
+        enum Tagged {
+            StateFile,
+            Oslo {
+                #[serde(default)]
+                store: Option<String>,
+            },
+            Besa {
+                #[serde(default)]
+                level: u8,
+                #[serde(default)]
+                vault: Option<PathBuf>,
+                #[serde(default)]
+                socket: Option<PathBuf>,
+            },
+            Command {
+                get: Vec<String>,
+                set: Vec<String>,
+                delete: Vec<String>,
+            },
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Short(String),
+            Full(Tagged),
+        }
+
+        match Raw::deserialize(deserializer)? {
+            Raw::Short(s) => match s.as_str() {
+                "state-file" | "state_file" => Ok(Self::StateFile),
+                "oslo" => Ok(Self::Oslo { store: None }),
+                "besa" => Ok(Self::Besa {
+                    level: 0,
+                    vault: None,
+                    socket: None,
+                }),
+                other => Err(serde::de::Error::custom(format!(
+                    "unsupported credential_helper {other:?} (expected \"state-file\", \"oslo\", \"besa\", or a table)"
+                ))),
+            },
+            Raw::Full(t) => Ok(match t {
+                Tagged::StateFile => Self::StateFile,
+                Tagged::Oslo { store } => Self::Oslo { store },
+                Tagged::Besa {
+                    level,
+                    vault,
+                    socket,
+                } => Self::Besa {
+                    level,
+                    vault,
+                    socket,
+                },
+                Tagged::Command { get, set, delete } => Self::Command { get, set, delete },
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredTokenRecord {
     pub token: String,
@@ -62,6 +131,8 @@ struct StateTokenFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExchangedCacheEntry {
+    #[serde(default)]
+    issuer: String,
     token: String,
     expires_at: u64,
     refresh_at: u64,
@@ -117,7 +188,7 @@ pub fn sanitize_secret_key(raw: &str) -> String {
             out.push('-');
         }
     }
-    let trimmed = out.trim_start_matches('.');
+    let trimmed = out.trim_start_matches(['.', '-']);
     let mut s = if trimmed.is_empty() {
         "default".to_owned()
     } else {
@@ -127,6 +198,34 @@ pub fn sanitize_secret_key(raw: &str) -> String {
         s.truncate(180);
     }
     s
+}
+
+fn is_safe_helper_value(val: &str) -> bool {
+    !val.is_empty() && !val.starts_with('-') && !val.chars().any(char::is_control)
+}
+
+fn validate_helper_arg<'a>(val: &'a str, field: &str) -> Result<&'a str> {
+    if !is_safe_helper_value(val) {
+        bail!(
+            "unsafe credential helper {field}: must be non-empty, not start with '-', and contain no control characters"
+        );
+    }
+    Ok(val)
+}
+
+fn resolve_profile_key(app: &str, profile: &str, key_override: Option<&str>) -> Result<String> {
+    if let Some(raw) = key_override {
+        if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+            bail!("invalid credential_key: must be non-empty and contain no control characters");
+        }
+        let k = sanitize_secret_key(raw);
+        validate_helper_arg(&k, "key")?;
+        Ok(k)
+    } else {
+        let k = profile_secret_key(app, profile);
+        validate_helper_arg(&k, "key")?;
+        Ok(k)
+    }
 }
 
 pub fn profile_secret_key(app: &str, profile: &str) -> String {
@@ -169,9 +268,7 @@ impl CredentialStore {
         profile: &str,
         key_override: Option<&str>,
     ) -> Result<Option<String>> {
-        let key = key_override
-            .map(sanitize_secret_key)
-            .unwrap_or_else(|| profile_secret_key(app, profile));
+        let key = resolve_profile_key(app, profile, key_override)?;
         match &self.helper {
             CredentialHelperConfig::StateFile => {
                 let st = load_state_file(&state_tokens_path()?)?;
@@ -189,9 +286,7 @@ impl CredentialStore {
         token: &str,
         url: Option<&str>,
     ) -> Result<()> {
-        let key = key_override
-            .map(sanitize_secret_key)
-            .unwrap_or_else(|| profile_secret_key(app, profile));
+        let key = resolve_profile_key(app, profile, key_override)?;
         let (exp, sub) = decode_jwt_exp_sub(token);
         match &self.helper {
             CredentialHelperConfig::StateFile => {
@@ -201,12 +296,12 @@ impl CredentialStore {
                     key,
                     StoredTokenRecord {
                         token: token.to_owned(),
-                        expires_at: Some(exp),
+                        expires_at: exp,
                         subject: sub,
                         updated_at: unix_now(),
                     },
                 );
-                save_toml_atomic_0600(&path, &st)
+                save_secret_toml_atomic_0600(&path, &st)
             }
             _ => self.helper_set(&key, token, url, sub.as_deref()),
         }
@@ -218,9 +313,7 @@ impl CredentialStore {
         profile: &str,
         key_override: Option<&str>,
     ) -> Result<bool> {
-        let key = key_override
-            .map(sanitize_secret_key)
-            .unwrap_or_else(|| profile_secret_key(app, profile));
+        let key = resolve_profile_key(app, profile, key_override)?;
         match &self.helper {
             CredentialHelperConfig::StateFile => {
                 let path = state_tokens_path()?;
@@ -230,7 +323,7 @@ impl CredentialStore {
                 let mut st = load_state_file(&path)?;
                 let removed = st.profiles.remove(&key).is_some();
                 if removed {
-                    save_toml_atomic_0600(&path, &st)?;
+                    save_secret_toml_atomic_0600(&path, &st)?;
                 }
                 Ok(removed)
             }
@@ -253,7 +346,7 @@ impl CredentialStore {
                 let (exp, sub) = decode_jwt_exp_sub(&tok);
                 StoredTokenRecord {
                     token: tok,
-                    expires_at: Some(exp),
+                    expires_at: exp,
                     subject: sub,
                     updated_at: unix_now(),
                 }
@@ -274,6 +367,7 @@ impl CredentialStore {
         let norm = issuer.trim_end_matches('/');
         let key = issuer_secret_key(norm);
         let (exp, sub) = decode_jwt_exp_sub(token);
+        let _ = clear_exchanged_tokens_for_issuer(norm);
         match &self.helper {
             CredentialHelperConfig::StateFile => {
                 let path = state_tokens_path()?;
@@ -282,12 +376,12 @@ impl CredentialStore {
                     norm.to_owned(),
                     StoredTokenRecord {
                         token: token.to_owned(),
-                        expires_at: Some(exp),
+                        expires_at: exp,
                         subject: sub,
                         updated_at: unix_now(),
                     },
                 );
-                save_toml_atomic_0600(&path, &st)
+                save_secret_toml_atomic_0600(&path, &st)
             }
             _ => self.helper_set(&key, token, Some(norm), sub.as_deref()),
         }
@@ -307,7 +401,7 @@ impl CredentialStore {
                 let a = st.issuers.remove(norm).is_some();
                 let b = st.issuers.remove(&key).is_some();
                 if a || b {
-                    save_toml_atomic_0600(&path, &st)?;
+                    save_secret_toml_atomic_0600(&path, &st)?;
                 }
                 Ok(a || b)
             }
@@ -316,10 +410,12 @@ impl CredentialStore {
     }
 
     fn helper_get(&self, key: &str) -> Result<Option<String>> {
+        validate_helper_arg(key, "key")?;
         let (prog, args) = match &self.helper {
             CredentialHelperConfig::Oslo { store } => {
                 let mut a = vec!["secret".to_owned()];
                 if let Some(s) = store {
+                    validate_helper_arg(s, "store")?;
                     a.push("--store".to_owned());
                     a.push(s.clone());
                 }
@@ -330,12 +426,16 @@ impl CredentialStore {
             CredentialHelperConfig::Besa { vault, socket, .. } => {
                 let mut a = vec!["password".to_owned(), "get".to_owned()];
                 if let Some(v) = vault {
+                    let vs = v.display().to_string();
+                    validate_helper_arg(&vs, "vault")?;
                     a.push("--vault".to_owned());
-                    a.push(v.display().to_string());
+                    a.push(vs);
                 }
                 if let Some(s) = socket {
+                    let ss = s.display().to_string();
+                    validate_helper_arg(&ss, "socket")?;
                     a.push("--socket".to_owned());
-                    a.push(s.display().to_string());
+                    a.push(ss);
                 }
                 a.push(key.replace('.', "/"));
                 ("besa".to_owned(), a)
@@ -352,9 +452,25 @@ impl CredentialStore {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .with_context(|| format!("running credential helper {prog}"))?;
+            .with_context(|| format!("spawning credential helper {prog}"))?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.trim().to_ascii_lowercase();
+            if lower.is_empty()
+                || lower.contains("not found")
+                || lower.contains("no such")
+                || lower.contains("does not exist")
+                || lower.contains("missing")
+                || lower.contains("no entry")
+                || lower.contains("unknown")
+            {
+                return Ok(None);
+            }
+            bail!(
+                "credential helper {prog} failed (exit {:?}): {}",
+                output.status.code(),
+                stderr.trim()
+            );
         }
         let val = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if val.is_empty() {
@@ -371,10 +487,12 @@ impl CredentialStore {
         url: Option<&str>,
         subject: Option<&str>,
     ) -> Result<()> {
+        validate_helper_arg(key, "key")?;
         let (prog, args) = match &self.helper {
             CredentialHelperConfig::Oslo { store } => {
                 let mut a = vec!["secret".to_owned()];
                 if let Some(s) = store {
+                    validate_helper_arg(s, "store")?;
                     a.push("--store".to_owned());
                     a.push(s.clone());
                 }
@@ -397,18 +515,26 @@ impl CredentialStore {
                     level.to_string(),
                 ];
                 if let Some(v) = vault {
+                    let vs = v.display().to_string();
+                    validate_helper_arg(&vs, "vault")?;
                     a.push("--vault".to_owned());
-                    a.push(v.display().to_string());
+                    a.push(vs);
                 }
                 if let Some(s) = socket {
+                    let ss = s.display().to_string();
+                    validate_helper_arg(&ss, "socket")?;
                     a.push("--socket".to_owned());
-                    a.push(s.display().to_string());
+                    a.push(ss);
                 }
-                if let Some(u) = url {
+                if let Some(u) = url
+                    && is_safe_helper_value(u)
+                {
                     a.push("--url".to_owned());
                     a.push(u.to_owned());
                 }
-                if let Some(sub) = subject {
+                if let Some(sub) = subject
+                    && is_safe_helper_value(sub)
+                {
                     a.push("--username".to_owned());
                     a.push(sub.to_owned());
                 }
@@ -437,10 +563,12 @@ impl CredentialStore {
     }
 
     fn helper_delete(&self, key: &str) -> Result<bool> {
+        validate_helper_arg(key, "key")?;
         let (prog, args) = match &self.helper {
             CredentialHelperConfig::Oslo { store } => {
                 let mut a = vec!["secret".to_owned()];
                 if let Some(s) = store {
+                    validate_helper_arg(s, "store")?;
                     a.push("--store".to_owned());
                     a.push(s.clone());
                 }
@@ -455,12 +583,16 @@ impl CredentialStore {
                     "--yes".to_owned(),
                 ];
                 if let Some(v) = vault {
+                    let vs = v.display().to_string();
+                    validate_helper_arg(&vs, "vault")?;
                     a.push("--vault".to_owned());
-                    a.push(v.display().to_string());
+                    a.push(vs);
                 }
                 if let Some(s) = socket {
+                    let ss = s.display().to_string();
+                    validate_helper_arg(&ss, "socket")?;
                     a.push("--socket".to_owned());
-                    a.push(s.display().to_string());
+                    a.push(ss);
                 }
                 a.push(key.replace('.', "/"));
                 ("besa".to_owned(), a)
@@ -474,7 +606,7 @@ impl CredentialStore {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .with_context(|| format!("running credential helper {prog}"))?;
+            .with_context(|| format!("spawning credential helper {prog}"))?;
         Ok(out.status.success())
     }
 }
@@ -499,18 +631,28 @@ fn load_state_file(path: &Path) -> Result<StateTokenFile> {
     toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn exchanged_cache_file(issuer: &str, audience: &str) -> Result<PathBuf> {
+fn exchanged_cache_file(issuer: &str, audience: &str, subject_token: &str) -> Result<PathBuf> {
+    let subject_hash = Sha256::digest(subject_token.as_bytes());
     let mut h = Sha256::new();
     h.update(issuer.trim_end_matches('/').as_bytes());
     h.update(b"\0");
     h.update(audience.as_bytes());
+    h.update(b"\0");
+    h.update(subject_hash);
     let hex_id = hex::encode(h.finalize());
     Ok(runtime_exchanged_dir()?.join(format!("{hex_id}.json")))
 }
 
-pub fn get_cached_exchanged_token(issuer: &str, audience: &str) -> Result<Option<String>> {
-    let path = exchanged_cache_file(issuer, audience)?;
+pub fn get_cached_exchanged_token(
+    issuer: &str,
+    audience: &str,
+    subject_token: &str,
+) -> Result<Option<String>> {
+    let path = exchanged_cache_file(issuer, audience, subject_token)?;
     if !path.exists() {
+        return Ok(None);
+    }
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
         return Ok(None);
     }
     let raw = fs::read_to_string(&path)?;
@@ -529,57 +671,45 @@ pub fn get_cached_exchanged_token(issuer: &str, audience: &str) -> Result<Option
 pub fn put_cached_exchanged_token(
     issuer: &str,
     audience: &str,
+    subject_token: &str,
     token: &str,
     expires_at: u64,
 ) -> Result<()> {
-    let path = exchanged_cache_file(issuer, audience)?;
+    let norm_issuer = issuer.trim_end_matches('/').to_owned();
+    let path = exchanged_cache_file(&norm_issuer, audience, subject_token)?;
     let now = unix_now();
     let ttl = expires_at.saturating_sub(now);
-    let refresh_at = now.saturating_add((ttl * 4) / 5);
+    let refresh_at = now.saturating_add(ttl.saturating_mul(4) / 5);
     let entry = ExchangedCacheEntry {
+        issuer: norm_issuer,
         token: token.to_owned(),
         expires_at,
         refresh_at,
     };
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("invalid exchanged cache path"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_vec(&entry)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    tmp.write_all(&body)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path)
-        .map_err(|e| anyhow!("persisting {}: {}", path.display(), e.error))?;
-    Ok(())
+    save_secret_bytes_atomic_0600(&path, &body)
 }
 
-pub fn clear_exchanged_tokens_for_issuer(_issuer: &str) -> Result<()> {
+pub fn clear_exchanged_tokens_for_issuer(issuer: &str) -> Result<()> {
     let dir = runtime_exchanged_dir()?;
     if !dir.exists() {
         return Ok(());
     }
+    let norm = issuer.trim_end_matches('/');
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
-        if entry.path().extension().is_some_and(|e| e == "json") {
-            let _ = fs::remove_file(entry.path());
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<ExchangedCacheEntry>(&raw)
+            && parsed.issuer == norm
+        {
+            let _ = fs::remove_file(&path);
         }
     }
     Ok(())
@@ -608,7 +738,12 @@ pub fn migrate_legacy_config_secrets(
             if let Some(tok) = prof.token.take()
                 && !tok.trim().is_empty()
             {
-                store.set_profile_token(
+                let profile_store = prof
+                    .credential_helper
+                    .as_ref()
+                    .map(|h| CredentialStore::new(Some(h)));
+                let target_store = profile_store.as_ref().unwrap_or(store);
+                target_store.set_profile_token(
                     app.name,
                     name,
                     prof.credential_key.as_deref(),
@@ -620,7 +755,7 @@ pub fn migrate_legacy_config_secrets(
             }
         }
         if changed {
-            cfg.save(config_path)?;
+            cfg.save_for(app, config_path)?;
             report.config_rewritten = true;
         }
     }
@@ -643,11 +778,11 @@ pub fn migrate_legacy_config_secrets(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn state_store_writes_never_touch_xdg_config_home() {
@@ -684,17 +819,58 @@ mod tests {
         put_cached_exchanged_token(
             "https://gate.example",
             "bank",
-            "exchanged-jwt",
+            "subj-a",
+            "exchanged-jwt-a",
+            unix_now() + 600,
+        )
+        .unwrap();
+        put_cached_exchanged_token(
+            "https://gate.example",
+            "bank",
+            "subj-b",
+            "exchanged-jwt-b",
+            unix_now() + 600,
+        )
+        .unwrap();
+        put_cached_exchanged_token(
+            "https://other.example",
+            "bank",
+            "subj-a",
+            "exchanged-jwt-other",
             unix_now() + 600,
         )
         .unwrap();
         assert_eq!(
-            get_cached_exchanged_token("https://gate.example", "bank")
+            get_cached_exchanged_token("https://gate.example", "bank", "subj-a")
                 .unwrap()
                 .as_deref(),
-            Some("exchanged-jwt")
+            Some("exchanged-jwt-a")
+        );
+        assert_eq!(
+            get_cached_exchanged_token("https://gate.example", "bank", "subj-b")
+                .unwrap()
+                .as_deref(),
+            Some("exchanged-jwt-b")
         );
         assert!(rt_dir.join("oath/exchanged").exists());
+
+        clear_exchanged_tokens_for_issuer("https://gate.example").unwrap();
+        assert!(
+            get_cached_exchanged_token("https://gate.example", "bank", "subj-a")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_cached_exchanged_token("https://gate.example", "bank", "subj-b")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            get_cached_exchanged_token("https://other.example", "bank", "subj-a")
+                .unwrap()
+                .as_deref(),
+            Some("exchanged-jwt-other")
+        );
 
         assert!(store.delete_profile_token("bank", "prod", None).unwrap());
         assert!(
@@ -711,6 +887,57 @@ mod tests {
         assert_eq!(k, "servworks.oath.gate.bresilla.com");
         assert!(!k.contains('/'));
         assert!(!k.starts_with('.'));
+        assert_eq!(sanitize_secret_key("--flag"), "flag");
+        assert_eq!(sanitize_secret_key("..--test"), "test");
+        assert_eq!(sanitize_secret_key("---..."), "default");
+    }
+
+    #[test]
+    fn credential_helper_deserializes_shorthand_and_table_forms() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(alias = "credential-helper")]
+            credential_helper: CredentialHelperConfig,
+        }
+        let w1: Wrap = toml::from_str("credential_helper = \"oslo\"\n").unwrap();
+        assert_eq!(
+            w1.credential_helper,
+            CredentialHelperConfig::Oslo { store: None }
+        );
+        let w2: Wrap = toml::from_str("credential-helper = \"besa\"\n").unwrap();
+        assert_eq!(
+            w2.credential_helper,
+            CredentialHelperConfig::Besa {
+                level: 0,
+                vault: None,
+                socket: None
+            }
+        );
+        let w3: Wrap = toml::from_str("credential_helper = \"state-file\"\n").unwrap();
+        assert_eq!(w3.credential_helper, CredentialHelperConfig::StateFile);
+        let w4: Wrap =
+            toml::from_str("[credential_helper]\nkind = \"oslo\"\nstore = \"work\"\n").unwrap();
+        assert_eq!(
+            w4.credential_helper,
+            CredentialHelperConfig::Oslo {
+                store: Some("work".into())
+            }
+        );
+    }
+
+    #[test]
+    fn helper_rejects_flag_injection_in_store_and_spawn_error_propagates() {
+        let bad = CredentialStore::new(Some(&CredentialHelperConfig::Oslo {
+            store: Some("--evil".into()),
+        }));
+        assert!(bad.get_profile_token("gate", "prod", None).is_err());
+
+        let missing_bin = CredentialStore::new(Some(&CredentialHelperConfig::Command {
+            get: vec!["/nonexistent/helper-binary-xyz".into(), "{key}".into()],
+            set: vec!["/nonexistent/helper-binary-xyz".into(), "{key}".into()],
+            delete: vec!["/nonexistent/helper-binary-xyz".into(), "{key}".into()],
+        }));
+        assert!(missing_bin.get_profile_token("gate", "prod", None).is_err());
     }
 
     #[cfg(unix)]

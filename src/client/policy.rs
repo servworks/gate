@@ -3,7 +3,10 @@ use clap::Subcommand;
 use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::{Value, json};
 
-use crate::{client::http::ApiClient, server::token::ServworksClaims};
+use crate::{
+    client::{encode_path_segment, http::ApiClient},
+    server::token::ServworksClaims,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum PolicyCommand {
@@ -64,7 +67,8 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: PolicyCommand) -> Re
             })
         }
         PolicyCommand::Show { group } => {
-            let val = api.get_json(&format!("/api/v1/policies/{group}")).await?;
+            let enc = encode_path_segment(&group);
+            let val = api.get_json(&format!("/api/v1/policies/{enc}")).await?;
             emit_output(global, &val, |fmt| {
                 let auds = val["audiences"]
                     .as_array()
@@ -104,9 +108,10 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: PolicyCommand) -> Re
                 Some(raw) => serde_json::from_str(&raw).context("parsing --claims-json")?,
                 None => ServworksClaims::default(),
             };
+            let enc = encode_path_segment(&group);
             let val = api
                 .put_json(
-                    &format!("/api/v1/policies/{group}"),
+                    &format!("/api/v1/policies/{enc}"),
                     &json!({
                         "description": description,
                         "admin": admin,
@@ -133,7 +138,8 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: PolicyCommand) -> Re
             })
         }
         PolicyCommand::Rm { group } => {
-            api.delete(&format!("/api/v1/policies/{group}")).await?;
+            let enc = encode_path_segment(&group);
+            api.delete(&format!("/api/v1/policies/{enc}")).await?;
             let out = json!({ "deleted": group });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Deleted policy", group)], fmt);

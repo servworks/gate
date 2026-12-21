@@ -5,7 +5,10 @@ use clap::Subcommand;
 use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::{Value, json};
 
-use crate::{client::http::ApiClient, server::token::ServworksClaims};
+use crate::{
+    client::{encode_path_segment, http::ApiClient},
+    server::token::ServworksClaims,
+};
 
 #[derive(Debug, Subcommand)]
 pub enum SshKeyCommand {
@@ -88,7 +91,8 @@ pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: SshKeyCommand) -> Re
             })
         }
         SshKeyCommand::Rm { id } => {
-            api.delete(&format!("/api/v1/auth/ssh-keys/{id}")).await?;
+            let enc = encode_path_segment(&id);
+            api.delete(&format!("/api/v1/auth/ssh-keys/{enc}")).await?;
             let out = json!({ "revoked": id });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Revoked SSH key", id)], fmt);

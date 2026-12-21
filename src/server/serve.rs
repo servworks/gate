@@ -16,6 +16,8 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as ConnBuilder,
 };
+use oath::cli::{GlobalArgs, emit_output, print_kv};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tower::Service;
 use tower_http::trace::TraceLayer;
@@ -70,8 +72,10 @@ async fn kanidm_fallback(
         .into_response()
 }
 
-pub async fn run(config_path: Option<PathBuf>, args: ServeArgs) -> Result<()> {
-    let path = config_path
+pub async fn run(global: &GlobalArgs, args: ServeArgs) -> Result<()> {
+    let path = global
+        .config
+        .clone()
         .or_else(|| std::env::var_os("GATE_SERVER_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("server.toml"));
     let cfg = Config::load(&path)?;
@@ -80,8 +84,19 @@ pub async fn run(config_path: Option<PathBuf>, args: ServeArgs) -> Result<()> {
         let _ = cfg.load_token_verifier()?;
         let _ = cfg.load_proxy_auth()?;
         let _ = cfg.load_forward_auth_secret()?;
-        println!("Configuration {} is valid", path.display());
-        return Ok(());
+        let out = json!({
+            "valid": true,
+            "config": path.display().to_string(),
+        });
+        return emit_output(global, &out, |fmt| {
+            print_kv(
+                &[
+                    ("Config", path.display().to_string()),
+                    ("Valid", "true".into()),
+                ],
+                fmt,
+            );
+        });
     }
 
     let listen = cfg.listen;

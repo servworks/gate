@@ -65,13 +65,59 @@ impl DbPool {
     pub async fn migrate(&self) -> Result<()> {
         match self {
             Self::Sqlite(conn) => {
-                let guard = conn.lock().await;
+                let mut guard = conn.lock().await;
+                {
+                    let tx = guard
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .context("starting SQLite schema upgrade transaction")?;
+                    let tokens_exists: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tokens')",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .context("checking tokens table existence")?
+                        != 0;
+                    if tokens_exists {
+                        let mut has_parent_jti = false;
+                        {
+                            let mut stmt = tx.prepare("PRAGMA table_info(tokens)")?;
+                            let mut rows = stmt.query([])?;
+                            while let Some(row) = rows.next()? {
+                                let col: String = row.get(1)?;
+                                if col == "parent_jti" {
+                                    has_parent_jti = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !has_parent_jti {
+                            tx.execute_batch("ALTER TABLE tokens ADD COLUMN parent_jti TEXT;")
+                                .context("adding parent_jti column to tokens table")?;
+                        }
+                    }
+                    tx.commit()
+                        .context("committing SQLite schema upgrade transaction")?;
+                }
                 guard
                     .execute_batch(SQLITE_INIT_SQL)
                     .context("applying SQLite migrations")?;
                 Ok(())
             }
             Self::Postgres(client) => {
+                client
+                    .batch_execute(
+                        "DO $$ BEGIN
+                            IF EXISTS (
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_name = 'tokens'
+                            ) THEN
+                                ALTER TABLE tokens ADD COLUMN IF NOT EXISTS parent_jti TEXT;
+                            END IF;
+                        END $$;",
+                    )
+                    .await
+                    .context("ensuring parent_jti column on PostgreSQL tokens table")?;
                 client
                     .batch_execute(POSTGRES_INIT_SQL)
                     .await

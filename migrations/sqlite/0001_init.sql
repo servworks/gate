@@ -7,11 +7,13 @@ CREATE TABLE IF NOT EXISTS tokens (
     expires_at INTEGER NOT NULL,
     revoked INTEGER NOT NULL DEFAULT 0,
     revoked_at INTEGER,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    parent_jti TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tokens_subject ON tokens(subject);
 CREATE INDEX IF NOT EXISTS idx_tokens_revoked ON tokens(revoked);
+CREATE INDEX IF NOT EXISTS idx_tokens_parent_jti ON tokens(parent_jti);
 
 CREATE TABLE IF NOT EXISTS ssh_keys (
     id TEXT PRIMARY KEY,
