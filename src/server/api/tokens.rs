@@ -176,6 +176,9 @@ async fn create_token(
     let (encoded, claims, used_alg) = verifier
         .issue(req.sub.clone(), ttl, audiences.clone(), req.claims, alg)
         .map_err(ApiError::Internal)?;
+    let parent_jti = (req.sub == caller_sub)
+        .then_some(identity.jti.as_deref())
+        .flatten();
     tokens::insert_with_parent(
         &state.db,
         &claims.jti,
@@ -184,7 +187,7 @@ async fn create_token(
         used_alg.as_str(),
         &audiences,
         claims.exp as i64,
-        identity.jti.as_deref(),
+        parent_jti,
     )
     .await
     .map_err(ApiError::Internal)?;
@@ -251,8 +254,8 @@ async fn revoke_all_my_tokens(
         .metrics
         .tokens_revoked_total
         .fetch_add(count as u64, Ordering::Relaxed);
-    for (jti, expires_at) in revoked {
-        state.dispatch_revocation_webhooks(jti, Some(sub.clone()), Some(expires_at));
+    for (jti, subject, expires_at) in revoked {
+        state.dispatch_revocation_webhooks(jti, Some(subject), Some(expires_at));
     }
     Ok(Json(json!({
         "subject": sub,

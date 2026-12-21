@@ -802,3 +802,429 @@ fn admin_cli_json_and_keygen_pubkey_path() {
     let mig_val: Value = serde_json::from_slice(&mig.stdout).unwrap();
     assert_eq!(mig_val["migrated"], true);
 }
+
+#[tokio::test]
+async fn forward_auth_withholds_proxy_secret_from_untrusted_callers() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (seed, _pk) = generate_mldsa65_keypair_b64();
+    let mldsa_path = dir.path().join("mldsa65.key");
+    let fwd_secret_path = dir.path().join("fwd.secret");
+    std::fs::write(&mldsa_path, &seed).unwrap();
+    std::fs::write(&fwd_secret_path, "downstream-secret-xyz").unwrap();
+
+    // Case A: no proxy_auth configured -> only direct loopback (no XFF/Forwarded) receives x-proxy-secret.
+    let mut cfg_a = base_config(dir.path(), mldsa_path.clone());
+    cfg_a.forward_auth.proxy_secret_file = Some(fwd_secret_path.clone());
+    let state_a = AppState::initialize(cfg_a).await.unwrap();
+    let (tok_a, _, _) = state_a
+        .token_verifier
+        .as_ref()
+        .unwrap()
+        .issue(
+            "alice".into(),
+            Duration::from_secs(600),
+            vec!["gate".into()],
+            ServworksClaims::default(),
+            None,
+        )
+        .unwrap();
+    let app_a = build_router(state_a);
+
+    let mut direct_lo = Request::builder()
+        .uri("/api/v1/auth/forward")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .body(Body::empty())
+        .unwrap();
+    direct_lo.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+    ));
+    let resp_lo = app_a.clone().oneshot(direct_lo).await.unwrap();
+    assert_eq!(resp_lo.status(), StatusCode::OK);
+    assert_eq!(
+        resp_lo
+            .headers()
+            .get("x-proxy-secret")
+            .and_then(|v| v.to_str().ok()),
+        Some("downstream-secret-xyz")
+    );
+
+    let mut proxied_lo = Request::builder()
+        .uri("/api/v1/auth/forward")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .header("x-forwarded-for", "203.0.113.5")
+        .body(Body::empty())
+        .unwrap();
+    proxied_lo.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:40001".parse::<SocketAddr>().unwrap(),
+    ));
+    let resp_xff = app_a.clone().oneshot(proxied_lo).await.unwrap();
+    assert_eq!(resp_xff.status(), StatusCode::OK);
+    assert!(resp_xff.headers().get("x-proxy-secret").is_none());
+
+    let mut external_req = Request::builder()
+        .uri("/api/v1/auth/forward")
+        .header("authorization", format!("Bearer {tok_a}"))
+        .body(Body::empty())
+        .unwrap();
+    external_req.extensions_mut().insert(ConnectInfo(
+        "203.0.113.9:50000".parse::<SocketAddr>().unwrap(),
+    ));
+    let resp_ext = app_a.oneshot(external_req).await.unwrap();
+    assert_eq!(resp_ext.status(), StatusCode::OK);
+    assert!(resp_ext.headers().get("x-proxy-secret").is_none());
+
+    // Case B: trusted_nets configured -> only matching proxy peer receives x-proxy-secret.
+    let mut cfg_b = base_config(dir.path(), mldsa_path);
+    cfg_b.database.url = format!("sqlite://{}", dir.path().join("gate-b.db").display());
+    cfg_b.forward_auth.proxy_secret_file = Some(fwd_secret_path);
+    cfg_b.auth.proxy = Some(ProxyAuthConfig {
+        trusted_proxies: vec!["10.0.0.10".into()],
+        trusted_unix_socket: false,
+        proxy_secret_file: None,
+        header: "X-Forwarded-Preferred-Username".into(),
+        groups_header: "X-Forwarded-Groups".into(),
+        admin_group: "servworks_admins".into(),
+    });
+    let state_b = AppState::initialize(cfg_b).await.unwrap();
+    let (tok_b, _, _) = state_b
+        .token_verifier
+        .as_ref()
+        .unwrap()
+        .issue(
+            "alice".into(),
+            Duration::from_secs(600),
+            vec!["gate".into()],
+            ServworksClaims::default(),
+            None,
+        )
+        .unwrap();
+    let app_b = build_router(state_b);
+
+    let mut trusted_req = Request::builder()
+        .uri("/api/v1/auth/forward")
+        .header("authorization", format!("Bearer {tok_b}"))
+        .header("x-forwarded-for", "203.0.113.5")
+        .body(Body::empty())
+        .unwrap();
+    trusted_req
+        .extensions_mut()
+        .insert(ConnectInfo("10.0.0.10:4444".parse::<SocketAddr>().unwrap()));
+    let resp_trusted = app_b.clone().oneshot(trusted_req).await.unwrap();
+    assert_eq!(resp_trusted.status(), StatusCode::OK);
+    assert_eq!(
+        resp_trusted
+            .headers()
+            .get("x-proxy-secret")
+            .and_then(|v| v.to_str().ok()),
+        Some("downstream-secret-xyz")
+    );
+
+    let mut untrusted_req = Request::builder()
+        .uri("/api/v1/auth/forward")
+        .header("authorization", format!("Bearer {tok_b}"))
+        .body(Body::empty())
+        .unwrap();
+    untrusted_req
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:4444".parse::<SocketAddr>().unwrap()));
+    let resp_untrusted = app_b.oneshot(untrusted_req).await.unwrap();
+    assert_eq!(resp_untrusted.status(), StatusCode::OK);
+    assert!(resp_untrusted.headers().get("x-proxy-secret").is_none());
+}
+
+#[tokio::test]
+async fn ssh_verify_succeeds_for_non_admin_group_with_empty_policy_audiences() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (seed, _pk) = generate_mldsa65_keypair_b64();
+    let mldsa_path = dir.path().join("mldsa65.key");
+    let proxy_secret_path = dir.path().join("proxy.secret");
+    std::fs::write(&mldsa_path, &seed).unwrap();
+    std::fs::write(&proxy_secret_path, "edge-secret").unwrap();
+
+    let mut cfg = base_config(dir.path(), mldsa_path);
+    cfg.auth.proxy = Some(ProxyAuthConfig {
+        trusted_proxies: vec!["127.0.0.1".into()],
+        trusted_unix_socket: false,
+        proxy_secret_file: Some(proxy_secret_path),
+        header: "X-Forwarded-Preferred-Username".into(),
+        groups_header: "X-Forwarded-Groups".into(),
+        admin_group: "servworks_admins".into(),
+    });
+    let state = AppState::initialize(cfg).await.unwrap();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    assert_eq!(
+        http.put(format!("{base}/api/v1/policies/basic_users"))
+            .header("X-Forwarded-Preferred-Username", "ops")
+            .header("X-Forwarded-Groups", "servworks_admins")
+            .header("X-Proxy-Secret", "edge-secret")
+            .json(&json!({
+                "description": "basic users with default gate audience",
+                "admin": false,
+                "audiences": [],
+                "claims": {},
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let key_path = dir.path().join("id_ed25519");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pub_key = std::fs::read_to_string(dir.path().join("id_ed25519.pub"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let reg = http
+        .post(format!("{base}/api/v1/auth/ssh-keys"))
+        .header("X-Forwarded-Preferred-Username", "bob")
+        .header("X-Forwarded-Groups", "basic_users")
+        .header("X-Proxy-Secret", "edge-secret")
+        .json(&json!({
+            "name": "bob-key",
+            "public_key": pub_key,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let ch: Value = http
+        .post(format!("{base}/api/v1/auth/ssh/challenge"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_path = dir.path().join("msg.txt");
+    std::fs::write(&msg_path, ch["challenge"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-Y", "sign", "-f"])
+            .arg(&key_path)
+            .args(["-n", "servworks-login:gate"])
+            .arg(&msg_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sig = std::fs::read_to_string(dir.path().join("msg.txt.sig")).unwrap();
+    let resp = http
+        .post(format!("{base}/api/v1/auth/ssh/verify"))
+        .json(&json!({
+            "challenge_id": ch["challenge_id"],
+            "public_key": pub_key,
+            "signature": sig,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["sub"].as_str(), Some("bob"));
+}
+
+#[tokio::test]
+async fn admin_cross_subject_token_survives_admin_revocation() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (seed, _pk) = generate_mldsa65_keypair_b64();
+    let mldsa_path = dir.path().join("mldsa65.key");
+    std::fs::write(&mldsa_path, &seed).unwrap();
+
+    type HookEvents = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let hook_events: HookEvents = Arc::new(Mutex::new(Vec::new()));
+    let hook_ref = Arc::clone(&hook_events);
+    let wh_app = Router::new().route(
+        "/hook",
+        post(move |Json(body): Json<Value>| {
+            let log = Arc::clone(&hook_ref);
+            async move {
+                if let Some(j) = body.get("jti").and_then(Value::as_str) {
+                    let sub = body
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    log.lock().unwrap().push((j.to_owned(), sub));
+                }
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(wh_listener, wh_app).await;
+    });
+
+    let mut cfg = base_config(dir.path(), mldsa_path);
+    cfg.revocation.webhooks.push(RevocationWebhookConfig {
+        url: format!("http://{wh_addr}/hook"),
+        bearer_token_file: None,
+        secret_file: None,
+    });
+    let state = AppState::initialize(cfg).await.unwrap();
+    let (admin_jwt, admin_claims, _) = state
+        .token_verifier
+        .as_ref()
+        .unwrap()
+        .issue(
+            "ops".into(),
+            Duration::from_secs(3600),
+            vec!["gate".into()],
+            ServworksClaims {
+                admin: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    tokens::insert(
+        &state.db,
+        &admin_claims.jti,
+        "ops-session",
+        "ops",
+        "ML-DSA-65",
+        &["gate".into()],
+        admin_claims.exp as i64,
+    )
+    .await
+    .unwrap();
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Admin mints a token for a service account ("ci-bot") and another for themselves ("ops").
+    let ci_tok: Value = http
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({ "sub": "ci-bot", "name": "ci", "audiences": ["gate"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ci_jwt = ci_tok["token"].as_str().unwrap().to_owned();
+
+    let ops_child: Value = http
+        .post(format!("{base}/api/v1/tokens"))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({ "sub": "ops", "name": "ops-child", "audiences": ["gate"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ops_child_jwt = ops_child["token"].as_str().unwrap().to_owned();
+    let ops_child_jti = ops_child["jti"].as_str().unwrap().to_owned();
+
+    // Admin revokes all their own tokens.
+    let rev_all = http
+        .post(format!("{base}/api/v1/tokens/revoke-all"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_all.status(), StatusCode::OK);
+
+    // Admin's own child token is revoked, while ci-bot's token survives intact.
+    assert_eq!(
+        http.get(format!("{base}/api/v1/auth/whoami"))
+            .bearer_auth(&ops_child_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let ci_who = http
+        .get(format!("{base}/api/v1/auth/whoami"))
+        .bearer_auth(&ci_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ci_who.status(), StatusCode::OK);
+    let ci_body: Value = ci_who.json().await.unwrap();
+    assert_eq!(ci_body["sub"].as_str(), Some("ci-bot"));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let events = hook_events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|(j, s)| j == &ops_child_jti && s.as_deref() == Some("ops"))
+    );
+}
+
+#[test]
+fn kanidm_allowlist_and_wal_snapshot_safety() {
+    use gate::server::{backup::snapshot_sqlite_db, kanidm::is_allowed_kanidm_path};
+
+    assert!(is_allowed_kanidm_path("/v1/self"));
+    assert!(is_allowed_kanidm_path("/status"));
+    assert!(is_allowed_kanidm_path(
+        "/oauth2/openid/app/.well-known/openid-configuration"
+    ));
+    assert!(!is_allowed_kanidm_path("/ui/login"));
+    assert!(!is_allowed_kanidm_path("/v1/../ui/login"));
+    assert!(!is_allowed_kanidm_path("/v1/%2e%2e/ui/login"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal.db");
+    let backup_path = dir.path().join("wal-backup.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+         INSERT INTO kv VALUES ('a', '1');",
+    )
+    .unwrap();
+    snapshot_sqlite_db(&db_path, &backup_path).unwrap();
+
+    let verify_conn = rusqlite::Connection::open(&backup_path).unwrap();
+    let val: String = verify_conn
+        .query_row("SELECT v FROM kv WHERE k = 'a'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(val, "1");
+}

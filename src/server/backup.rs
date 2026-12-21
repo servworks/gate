@@ -32,7 +32,48 @@ pub async fn verify_s3_backup(cfg: &S3BackupConfig, object_name: &str) -> Result
     Ok(bytes.len())
 }
 
-/// Runs one SQLite backup cycle: copies the DB, uploads to S3, and prunes beyond `retention_count`.
+/// Creates a consistent, WAL-safe SQLite snapshot via `VACUUM INTO` and atomically moves it to `out`.
+pub fn snapshot_sqlite_db(sqlite_path: &Path, out: &Path) -> Result<()> {
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating backup parent dir {}", parent.display()))?;
+    let tmp_path = parent.join(format!(".gate-backup-{}.db.tmp", uuid::Uuid::now_v7()));
+    let conn = rusqlite::Connection::open(sqlite_path)
+        .with_context(|| format!("opening sqlite db {}", sqlite_path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .context("configuring SQLite busy_timeout")?;
+    let tmp_str = tmp_path
+        .to_str()
+        .ok_or_else(|| anyhow!("backup path is not valid UTF-8: {}", tmp_path.display()))?;
+    if let Err(err) = conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "snapshotting sqlite db {} into {}",
+                sqlite_path.display(),
+                out.display()
+            )
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_path, out).with_context(|| {
+        format!(
+            "moving sqlite backup {} to {}",
+            tmp_path.display(),
+            out.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Runs one SQLite backup cycle: snapshots the DB via `VACUUM INTO`, uploads to S3, and prunes beyond `retention_count`.
 pub async fn run_sqlite_s3_backup_once(
     sqlite_db_url: &str,
     cfg: &S3BackupConfig,
@@ -42,14 +83,17 @@ pub async fn run_sqlite_s3_backup_once(
         .ok_or_else(|| anyhow!("scheduled backup only supports sqlite:// database URLs"))?
         .split('?')
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     let tmp = tempfile::tempdir().context("creating temporary backup dir")?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let object_name = format!("gate-{stamp}.db");
     let snapshot = tmp.path().join(&object_name);
-    tokio::fs::copy(sqlite_path, &snapshot)
+    let src = std::path::PathBuf::from(&sqlite_path);
+    let dst = snapshot.clone();
+    tokio::task::spawn_blocking(move || snapshot_sqlite_db(&src, &dst))
         .await
-        .with_context(|| format!("copying sqlite db {sqlite_path}"))?;
+        .context("joining sqlite snapshot task")??;
 
     let client = S3Client::new(cfg.clone())?;
     let uploaded_key = client.put_backup_file(&snapshot, &object_name).await?;

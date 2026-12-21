@@ -15,7 +15,8 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use ipnet::IpNet;
 use kanidmd_core::{
     CoreHandle,
     config::{Configuration, HttpAddressInfo, ServerRole, TlsConfiguration},
@@ -58,6 +59,25 @@ pub struct EmbeddedKanidm {
     handle: Arc<Mutex<Option<CoreHandle>>>,
     domain: String,
     kanidm_cfg: Arc<Configuration>,
+}
+
+const MAX_KANIDM_PROXY_BODY: usize = 1024 * 1024;
+
+pub fn is_allowed_kanidm_path(path: &str) -> bool {
+    if has_parent_dir_segment(path) {
+        return false;
+    }
+    ["/v1/", "/oauth2/", "/scim/", "/.well-known/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        || matches!(path, "/status" | "/oauth2")
+}
+
+fn has_parent_dir_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        seg == ".." || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e."
+    })
 }
 
 impl EmbeddedKanidm {
@@ -221,13 +241,24 @@ impl EmbeddedKanidm {
         self.introspect_bearer_only(&auth).await
     }
 
-    pub async fn proxy_request(&self, req: AxumRequest, peer_ip: IpAddr) -> Response {
+    pub async fn proxy_request(
+        &self,
+        req: AxumRequest,
+        peer_ip: IpAddr,
+        trusted_nets: &[IpNet],
+    ) -> Response {
         let (parts, body) = req.into_parts();
+        if has_parent_dir_segment(parts.uri.path()) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let path_and_query = parts
             .uri
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or("/");
+        if !path_and_query.starts_with('/') {
+            return (StatusCode::BAD_REQUEST, "invalid proxy target URI").into_response();
+        }
         let target_str = format!(
             "{}{}",
             self.base_url.as_str().trim_end_matches('/'),
@@ -236,23 +267,37 @@ impl EmbeddedKanidm {
         let Ok(target_url) = Url::parse(&target_str) else {
             return (StatusCode::BAD_REQUEST, "invalid proxy target URI").into_response();
         };
+        if target_url.origin() != self.base_url.origin()
+            || !is_allowed_kanidm_path(target_url.path())
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
             return (StatusCode::BAD_REQUEST, "invalid HTTP method").into_response();
         };
 
-        let body_bytes = match body.collect().await {
+        let body_bytes = match Limited::new(body, MAX_KANIDM_PROXY_BODY).collect().await {
             Ok(collected) => collected.to_bytes(),
-            Err(_) => {
+            Err(err) => {
+                if err.is::<LengthLimitError>() {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                        .into_response();
+                }
                 return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
             }
         };
 
+        let client_ip = oath::proxy::resolve_client_ip(Some(peer_ip), &parts.headers, trusted_nets);
         let discovery = target_url.path().contains("/.well-known/")
             && (target_url.path().contains("openid-configuration")
                 || target_url.path().contains("oauth-authorization-server"));
         let mut upstream = self.client.request(method, target_url);
         for (name, value) in &parts.headers {
-            if is_hop_by_hop(name.as_str()) {
+            if is_hop_by_hop(name.as_str())
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+                || name.as_str().eq_ignore_ascii_case("forwarded")
+                || name.as_str().eq_ignore_ascii_case("x-real-ip")
+            {
                 continue;
             }
             if let Ok(rn) = reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes())
@@ -261,7 +306,7 @@ impl EmbeddedKanidm {
                 upstream = upstream.header(rn, rv);
             }
         }
-        upstream = upstream.header("x-forwarded-for", peer_ip.to_string());
+        upstream = upstream.header("x-forwarded-for", client_ip.to_string());
         if !body_bytes.is_empty() {
             upstream = upstream.body(body_bytes);
         }

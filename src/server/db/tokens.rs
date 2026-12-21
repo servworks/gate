@@ -248,7 +248,10 @@ pub async fn revoke(
     }
 }
 
-pub async fn revoke_all_for_subject(pool: &DbPool, subject: &str) -> Result<Vec<(String, i64)>> {
+pub async fn revoke_all_for_subject(
+    pool: &DbPool,
+    subject: &str,
+) -> Result<Vec<(String, String, i64)>> {
     let now = unix_now() as i64;
     match pool {
         DbPool::Sqlite(conn) => {
@@ -267,11 +270,11 @@ pub async fn revoke_all_for_subject(pool: &DbPool, subject: &str) -> Result<Vec<
                      UPDATE tokens
                      SET revoked = 1, revoked_at = COALESCE(revoked_at, ?1)
                      WHERE revoked = 0 AND jti IN (SELECT jti FROM tree)
-                     RETURNING jti, expires_at",
+                     RETURNING jti, subject, expires_at",
                 )?;
                 let mut rows = stmt.query(params![now, subject])?;
                 while let Some(r) = rows.next()? {
-                    out.push((r.get(0)?, r.get(1)?));
+                    out.push((r.get(0)?, r.get(1)?, r.get(2)?));
                 }
             }
             tx.commit()
@@ -289,12 +292,15 @@ pub async fn revoke_all_for_subject(pool: &DbPool, subject: &str) -> Result<Vec<
                      UPDATE tokens
                      SET revoked = TRUE, revoked_at = COALESCE(revoked_at, $1)
                      WHERE revoked = FALSE AND jti IN (SELECT jti FROM tree)
-                     RETURNING jti, expires_at",
+                     RETURNING jti, subject, expires_at",
                     &[&now, &subject],
                 )
                 .await
                 .context("revoking all subject tokens in PostgreSQL")?;
-            Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
         }
     }
 }

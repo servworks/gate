@@ -379,15 +379,15 @@ pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
                     .ok_or_else(|| anyhow!("db backup only supports sqlite:// database URLs"))?
                     .split('?')
                     .next()
-                    .unwrap_or_default();
-                if let Some(parent) = out.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(sqlite_path, &out).with_context(|| {
-                    format!("copying sqlite db {sqlite_path} to {}", out.display())
-                })?;
+                    .unwrap_or_default()
+                    .to_owned();
+                let src = PathBuf::from(&sqlite_path);
+                let dst = out.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::server::backup::snapshot_sqlite_db(&src, &dst)
+                })
+                .await
+                .context("joining sqlite snapshot task")??;
                 let uploaded =
                     maybe_upload_backup(&cfg, &out, s3_key.as_deref(), s3_url.as_deref()).await?;
                 let val = json!({
@@ -571,8 +571,7 @@ fn run_token_rotate(global: &GlobalArgs, out: &std::path::Path) -> Result<()> {
     let (seed, pk) = generate_mldsa65_keypair_b64();
     oath::token::write_secret_file(out, &seed)?;
     let pub_path = oath::token::pubkey_path_for(out);
-    std::fs::write(&pub_path, format!("{pk}\n"))
-        .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
+    oath::token::write_public_file(&pub_path, &pk)?;
     let val = json!({
         "alg": "ML-DSA-65",
         "secret_path": out.display().to_string(),
@@ -617,8 +616,7 @@ fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) ->
             if let Some(ref path) = out {
                 oath::token::write_secret_file(path, &seed)?;
                 let pub_path = oath::token::pubkey_path_for(path);
-                std::fs::write(&pub_path, format!("{pk}\n"))
-                    .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
+                oath::token::write_public_file(&pub_path, &pk)?;
                 let val = json!({
                     "alg": "ML-DSA-65",
                     "secret_path": path.display().to_string(),

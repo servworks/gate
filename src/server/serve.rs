@@ -51,11 +51,7 @@ async fn kanidm_fallback(
     req: Request,
 ) -> Response {
     let path = req.uri().path();
-    if !["/v1/", "/oauth2/", "/scim/", "/.well-known/"]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
-        && !matches!(path, "/status" | "/oauth2")
-    {
+    if !crate::server::kanidm::is_allowed_kanidm_path(path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(ref kanidm) = state.kanidm {
@@ -63,7 +59,12 @@ async fn kanidm_fallback(
             .metrics
             .kanidm_proxied_total
             .fetch_add(1, Ordering::Relaxed);
-        return kanidm.proxy_request(req, peer.ip()).await;
+        let trusted_nets = state
+            .proxy_auth
+            .as_ref()
+            .map(|p| p.trusted_nets.as_slice())
+            .unwrap_or(&[]);
+        return kanidm.proxy_request(req, peer.ip(), trusted_nets).await;
     }
     (
         StatusCode::NOT_FOUND,

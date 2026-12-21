@@ -1,8 +1,8 @@
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -452,9 +452,17 @@ async fn ssh_verify(
             ));
         }
         if !live_admin {
-            effective_scope
-                .audiences
-                .retain(|a| pol_auds.iter().any(|p| p == a));
+            if effective_scope.audiences.is_empty() {
+                effective_scope.audiences = vec!["gate".into()];
+            }
+            let allowed = |a: &String| {
+                if pol_auds.is_empty() {
+                    a == "gate"
+                } else {
+                    pol_auds.iter().any(|p| p == a)
+                }
+            };
+            effective_scope.audiences.retain(allowed);
             if effective_scope.audiences.is_empty() {
                 return Err(ApiError::Forbidden(
                     "SSH key audiences exceed current group policy".into(),
@@ -482,6 +490,7 @@ struct ForwardAuthQuery {
 
 async fn forward_auth(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(q): Query<ForwardAuthQuery>,
     identity: Identity,
@@ -525,7 +534,19 @@ async fn forward_auth(
     if let Ok(v) = HeaderValue::from_str(&groups.join(",")) {
         h.insert("x-forwarded-groups", v);
     }
-    if let Some(ref secret) = state.forward_auth_secret
+    let peer_ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip().to_canonical());
+    let trusted_peer = match state
+        .proxy_auth
+        .as_ref()
+        .filter(|p| !p.trusted_nets.is_empty())
+    {
+        Some(proxy_cfg) => {
+            peer_ip.is_some_and(|ip| proxy_cfg.trusted_nets.iter().any(|net| net.contains(&ip)))
+        }
+        None => oath::observability::is_direct_loopback(peer_ip, &headers),
+    };
+    if trusted_peer
+        && let Some(ref secret) = state.forward_auth_secret
         && let Ok(v) = HeaderValue::from_str(secret.as_str())
     {
         h.insert("x-proxy-secret", v);

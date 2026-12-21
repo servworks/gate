@@ -588,24 +588,22 @@ pub(crate) fn save_secret_bytes_atomic_0600(path: &Path, body: &[u8]) -> Result<
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if let Ok(meta) = fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to write secret under symlinked directory {}",
-            parent.display()
-        );
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if !parent.exists() {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)
                 .with_context(|| format!("creating secret dir {}", parent.display()))?;
-        } else {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        } else if let Some(name) = parent.file_name().and_then(|n| n.to_str())
+            && matches!(name, "oath" | "exchanged")
+            && let Ok(meta) = fs::metadata(parent)
+            && meta.is_dir()
+            && meta.uid() == unsafe { libc::geteuid() }
+        {
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
                 .with_context(|| format!("setting 0700 on secret dir {}", parent.display()))?;
         }
@@ -771,13 +769,11 @@ impl ClientConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let inferred_app = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && !s.starts_with('.'))
-            .unwrap_or("oath");
-        self.migrate_inline_tokens(inferred_app)?;
+        if self.servers.values().any(|p| p.token.is_some()) {
+            bail!(
+                "ClientConfig::save refuses to migrate inline tokens without an explicit app; use ClientConfig::save_for(app, path) instead"
+            );
+        }
         save_toml_atomic_0600(path, self)
     }
 
@@ -1133,9 +1129,10 @@ pub async fn run_web_login(base_url: &Url) -> Result<String> {
         loop {
             let (mut stream, _) = listener.accept().await?;
             let mut buf = vec![0u8; 4096];
-            let n = match stream.read(&mut buf).await {
-                Ok(0) | Err(_) => continue,
-                Ok(n) => n,
+            let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => continue,
+                Ok(Ok(n)) => n,
             };
             let req_line = String::from_utf8_lossy(&buf[..n]);
             let Some(target) = req_line
@@ -1482,7 +1479,11 @@ mod tests {
             .unwrap(),
         );
         cfg.default_server = Some("local".into());
-        cfg.save(&link).unwrap();
+        assert!(
+            cfg.save(&link).is_err(),
+            "ClientConfig::save must refuse inline tokens without an explicit ClientApp"
+        );
+        cfg.save_for(ClientApp::new("gate", "GATE"), &link).unwrap();
 
         assert!(
             fs::symlink_metadata(&link)
@@ -1499,6 +1500,7 @@ mod tests {
             reloaded.servers["local"].token.is_none(),
             "inline tokens must never be serialized to config.toml"
         );
+        reloaded.save(&link).unwrap();
         let raw = fs::read_to_string(&target).unwrap();
         assert!(!raw.contains("tok123"));
 
@@ -1543,14 +1545,15 @@ insecure-http = true
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let dir = tempfile::tempdir().unwrap();
-            let sub = dir.path().join("secrets");
-            fs::create_dir(&sub).unwrap();
-            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
 
-            let target = sub.join("tokens.toml");
+            // Owned "oath" dir gets tightened to 0700.
+            let oath_dir = dir.path().join("oath");
+            fs::create_dir(&oath_dir).unwrap();
+            fs::set_permissions(&oath_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let target = oath_dir.join("tokens.toml");
             save_secret_bytes_atomic_0600(&target, b"hello = 1\n").unwrap();
             assert_eq!(
-                fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+                fs::metadata(&oath_dir).unwrap().permissions().mode() & 0o777,
                 0o700
             );
             assert_eq!(
@@ -1558,9 +1561,45 @@ insecure-http = true
                 0o600
             );
 
-            let link = sub.join("link.toml");
+            // Symlink at the final secret path is rejected.
+            let link = oath_dir.join("link.toml");
             symlink(&target, &link).unwrap();
             assert!(save_secret_bytes_atomic_0600(&link, b"nope").is_err());
+
+            // Pre-existing non-oath dir (e.g. /tmp or shared dir) must NOT be chmodded to 0700.
+            let shared = dir.path().join("tmp");
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+            let shared_file = shared.join("secret.toml");
+            save_secret_bytes_atomic_0600(&shared_file, b"ok = true\n").unwrap();
+            assert_eq!(
+                fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(&shared_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            // Symlinked XDG state ancestor (e.g. NixOS impermanence) must succeed.
+            let real_state = dir.path().join("persist_state");
+            fs::create_dir(&real_state).unwrap();
+            let linked_state = dir.path().join("xdg_state");
+            symlink(&real_state, &linked_state).unwrap();
+            let symlinked_oath_target = linked_state.join("oath").join("sessions.toml");
+            save_secret_bytes_atomic_0600(&symlinked_oath_target, b"s = 1\n").unwrap();
+            assert_eq!(
+                fs::read_to_string(&symlinked_oath_target).unwrap(),
+                "s = 1\n"
+            );
+            assert_eq!(
+                fs::metadata(&symlinked_oath_target)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
     }
 

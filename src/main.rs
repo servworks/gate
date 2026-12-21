@@ -87,9 +87,15 @@ enum SystemCommand {
     Completions { shell: Shell },
 }
 
-fn init_tracing(json_logs: bool) {
+fn init_tracing(is_server: bool, json_logs: bool) {
     let filter = gate::server::kanidm::kanidm_tracing_filter("info");
-    if json_logs {
+    if !is_server {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(ForestLayer::sink())
+            .with(fmt::layer().with_writer(std::io::stderr))
+            .init();
+    } else if json_logs {
         tracing_subscriber::registry()
             .with(filter)
             .with(ForestLayer::sink())
@@ -116,6 +122,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     let is_server = matches!(cli.command, Commands::Serve(_));
     init_tracing(
+        is_server,
         is_server
             && oath::observability::resolve_log_format("GATE")
                 == oath::observability::LogFormat::Json,

@@ -842,6 +842,39 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn write_public_file(path: &Path, content: &str) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write public file through symlink {}",
+            path.display()
+        );
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating dir {}", parent.display()))?;
+    }
+    let body = format!("{}\n", content.trim_end_matches('\n'));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temp public file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persisting public file {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1086,6 +1119,15 @@ mod tests {
             let link = dir.path().join("link.key");
             symlink(&secret, &link).unwrap();
             assert!(write_secret_file(&link, "override").is_err());
+
+            let pubf = dir.path().join("mldsa65.key.pub");
+            write_public_file(&pubf, "pub-data\n\n").unwrap();
+            assert_eq!(std::fs::read_to_string(&pubf).unwrap(), "pub-data\n");
+            let pub_mode = std::fs::metadata(&pubf).unwrap().permissions().mode() & 0o777;
+            assert_eq!(pub_mode, 0o644);
+            let pub_link = dir.path().join("link.pub");
+            symlink(&pubf, &pub_link).unwrap();
+            assert!(write_public_file(&pub_link, "override").is_err());
         }
         assert_eq!(
             pubkey_path_for(Path::new("/etc/gate/mldsa65.key")),

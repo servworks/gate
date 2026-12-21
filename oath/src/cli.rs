@@ -507,6 +507,11 @@ pub async fn run_standard_logout(
         } else if let (Some(p), Some(tok)) = (effective_prof.as_mut(), global.token.as_ref()) {
             p.token = Some(tok.clone());
         }
+        if let Some(p) = effective_prof.as_mut()
+            && p.credential_helper.is_none()
+        {
+            p.credential_helper = helper.cloned();
+        }
 
         if let Some(ref p) = effective_prof
             && let Ok(client) = ApiClient::from_profile_async(app, &name, p, app.name).await
