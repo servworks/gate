@@ -4,6 +4,7 @@ use glob::{MatchOptions, Pattern};
 use serde::{Deserialize, Serialize};
 
 pub const SERVWORKS_CLAIMS_KEY: &str = "https://jwt.servworks.dev/v1";
+pub const DEFAULT_AUDIENCES: &[&str] = &["bank", "cast", "silo", "veco", "warp", "desk", "gate"];
 
 pub fn glob_matches(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
@@ -685,6 +686,123 @@ impl GateAccess {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskProjectPermissions {
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub triage: bool,
+    #[serde(default)]
+    pub write: bool,
+    #[serde(default)]
+    pub admin: bool,
+}
+
+impl DeskProjectPermissions {
+    pub fn full() -> Self {
+        Self {
+            read: true,
+            triage: true,
+            write: true,
+            admin: true,
+        }
+    }
+
+    pub fn member() -> Self {
+        Self {
+            read: true,
+            triage: true,
+            write: true,
+            admin: false,
+        }
+    }
+
+    pub fn viewer() -> Self {
+        Self {
+            read: true,
+            triage: false,
+            write: false,
+            admin: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.read && !self.triage && !self.write && !self.admin
+    }
+
+    pub fn merge_or(&mut self, other: &Self) {
+        self.read |= other.read;
+        self.triage |= other.triage;
+        self.write |= other.write;
+        self.admin |= other.admin;
+    }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        if self.admin {
+            return true;
+        }
+        let eff_write = self.write;
+        let eff_triage = self.triage || eff_write;
+        let eff_read = self.read || eff_triage;
+        (!requested.admin)
+            && (!requested.write || eff_write)
+            && (!requested.triage || eff_triage)
+            && (!requested.read || eff_read)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeskAccess {
+    #[serde(default)]
+    pub create_project: bool,
+    #[serde(default)]
+    pub projects: BTreeMap<String, DeskProjectPermissions>,
+}
+
+impl DeskAccess {
+    pub fn is_empty(&self) -> bool {
+        !self.create_project && self.projects.values().all(DeskProjectPermissions::is_empty)
+    }
+
+    pub fn merge_or(&mut self, other: &Self) {
+        self.create_project |= other.create_project;
+        for (pat, perm) in &other.projects {
+            self.projects.entry(pat.clone()).or_default().merge_or(perm);
+        }
+    }
+
+    pub fn project_perms(&self, top_admin: bool, project_key: &str) -> DeskProjectPermissions {
+        if top_admin {
+            return DeskProjectPermissions::full();
+        }
+        let mut merged = DeskProjectPermissions::default();
+        for (pat, perm) in &self.projects {
+            if glob_matches(pat, project_key) {
+                merged.merge_or(perm);
+            }
+        }
+        merged
+    }
+
+    pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
+        if caller_admin {
+            return true;
+        }
+        if requested.create_project && !self.create_project {
+            return false;
+        }
+        requested.projects.iter().all(|(req_pat, req_perm)| {
+            let mut merged = DeskProjectPermissions::default();
+            for (pat, perm) in &self.projects {
+                if pattern_covered_by(pat, req_pat, false) {
+                    merged.merge_or(perm);
+                }
+            }
+            merged.covers(req_perm)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServworksClaims {
     #[serde(default)]
     pub admin: bool,
@@ -698,6 +816,8 @@ pub struct ServworksClaims {
     pub veco: Option<VecoAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warp: Option<WarpAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desk: Option<DeskAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateAccess>,
     #[serde(flatten)]
@@ -722,6 +842,9 @@ impl ServworksClaims {
         if let Some(ref w) = other.warp {
             self.warp.get_or_insert_with(Default::default).merge_or(w);
         }
+        if let Some(ref d) = other.desk {
+            self.desk.get_or_insert_with(Default::default).merge_or(d);
+        }
         if let Some(ref g) = other.gate {
             self.gate.get_or_insert_with(Default::default).merge_or(g);
         }
@@ -732,6 +855,16 @@ impl ServworksClaims {
 
     pub fn gate_access(&self) -> GateAccess {
         self.gate.clone().unwrap_or_default()
+    }
+
+    pub fn desk_access(&self) -> DeskAccess {
+        if let Some(ref d) = self.desk {
+            return d.clone();
+        }
+        self.extra
+            .get("desk")
+            .and_then(|v| serde_json::from_value::<DeskAccess>(v.clone()).ok())
+            .unwrap_or_default()
     }
 
     pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
@@ -784,6 +917,12 @@ impl ServworksClaims {
                 .warp
                 .as_ref()
                 .is_some_and(|w| w.is_subset_of(false, req_warp))
+        {
+            return false;
+        }
+        if let Some(ref req_desk) = requested.desk
+            && !req_desk.is_empty()
+            && !self.desk_access().is_subset_of(false, req_desk)
         {
             return false;
         }
@@ -901,6 +1040,60 @@ mod tests {
         };
         assert!(!holder.is_subset_of(false, &escalated));
         assert!(holder.is_subset_of(true, &escalated));
+    }
+
+    #[test]
+    fn desk_access_subset_merge_and_legacy_extra_fallback() {
+        let mut holder = ServworksClaims {
+            desk: Some(DeskAccess {
+                create_project: false,
+                projects: BTreeMap::from([("OPS*".into(), DeskProjectPermissions::member())]),
+            }),
+            ..Default::default()
+        };
+        let extra = ServworksClaims {
+            desk: Some(DeskAccess {
+                create_project: true,
+                projects: BTreeMap::from([("DESK".into(), DeskProjectPermissions::viewer())]),
+            }),
+            ..Default::default()
+        };
+        holder.merge_or(&extra);
+        assert!(holder.desk_access().create_project);
+        assert!(holder.desk_access().project_perms(false, "OPS-1").write);
+        assert!(holder.desk_access().project_perms(false, "DESK").read);
+        assert!(!holder.desk_access().project_perms(false, "DESK").write);
+
+        let child_ok = ServworksClaims {
+            desk: Some(DeskAccess {
+                create_project: false,
+                projects: BTreeMap::from([("OPS1".into(), DeskProjectPermissions::viewer())]),
+            }),
+            ..Default::default()
+        };
+        assert!(holder.is_subset_of(false, &child_ok));
+
+        let child_esc = ServworksClaims {
+            desk: Some(DeskAccess {
+                create_project: false,
+                projects: BTreeMap::from([("DESK".into(), DeskProjectPermissions::member())]),
+            }),
+            ..Default::default()
+        };
+        assert!(!holder.is_subset_of(false, &child_esc));
+
+        let legacy = ServworksClaims {
+            extra: BTreeMap::from([(
+                "desk".into(),
+                serde_json::json!({
+                    "create_project": true,
+                    "projects": { "ENG": { "read": true, "write": true } }
+                }),
+            )]),
+            ..Default::default()
+        };
+        assert!(legacy.desk_access().create_project);
+        assert!(legacy.desk_access().project_perms(false, "ENG").write);
     }
 }
 

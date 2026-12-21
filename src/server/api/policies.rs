@@ -70,10 +70,17 @@ async fn upsert_policy(
     Json(req): Json<UpsertPolicyRequest>,
 ) -> Result<Json<Value>, ApiError> {
     identity.require(GatePermission::PoliciesWrite)?;
-    if (req.admin || req.claims.admin) && !identity.admin {
-        return Err(ApiError::Forbidden(
-            "only admins may grant admin in group policies".into(),
-        ));
+    if !identity.admin {
+        if req.admin || req.claims.admin || req.claims.gate_access().admin {
+            return Err(ApiError::Forbidden(
+                "only admins may grant admin in group policies".into(),
+            ));
+        }
+        if !identity.claims.is_subset_of(false, &req.claims) {
+            return Err(ApiError::Forbidden(
+                "requested policy claims exceed caller permissions".into(),
+            ));
+        }
     }
     let group_trimmed = group.trim();
     if group_trimmed.is_empty() || group_trimmed.len() > 128 {

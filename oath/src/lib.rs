@@ -17,6 +17,12 @@ pub mod tls;
 pub mod client;
 
 #[cfg(feature = "client")]
+pub mod credentials;
+
+#[cfg(feature = "cli")]
+pub mod cli;
+
+#[cfg(feature = "client")]
 pub mod jwks;
 
 #[cfg(feature = "client")]

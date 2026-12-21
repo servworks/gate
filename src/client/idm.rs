@@ -1,68 +1,149 @@
 use anyhow::Result;
 use clap::Subcommand;
-use serde_json::json;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::{Value, json};
 
-use crate::client::http::{ApiClient, print_json};
+use crate::client::http::ApiClient;
+
+#[derive(Debug, Subcommand)]
+pub enum IdmCommand {
+    /// Manage Kanidm person accounts
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+    /// Manage Kanidm groups and memberships
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
+    /// Manage Kanidm OAuth2 / OIDC clients
+    Oauth2 {
+        #[command(subcommand)]
+        command: Oauth2Command,
+    },
+}
 
 #[derive(Debug, Subcommand)]
 pub enum UserCommand {
     /// List Kanidm person accounts
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Inspect one Kanidm person account
-    Get { name: String },
+    #[command(aliases = ["get", "info", "view"])]
+    Show { name: String },
     /// Create a Kanidm person account
+    #[command(aliases = ["add", "new"])]
     Create {
         name: String,
         #[arg(long)]
         display_name: Option<String>,
     },
     /// Delete a Kanidm person account
-    Delete { name: String },
+    #[command(aliases = ["delete", "remove"])]
+    Rm { name: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum GroupCommand {
     /// List Kanidm groups
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Create a Kanidm group
+    #[command(aliases = ["add", "new"])]
     Create { name: String },
-    /// Add members to a Kanidm group
-    AddMember { group: String, member: String },
-    /// Remove members from a Kanidm group
-    RemoveMember { group: String, member: String },
+    /// Manage group membership
+    Member {
+        #[command(subcommand)]
+        command: GroupMemberCommand,
+    },
     /// Delete a Kanidm group
-    Delete { name: String },
+    #[command(aliases = ["delete", "remove"])]
+    Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GroupMemberCommand {
+    /// Add a member to a Kanidm group
+    Add { group: String, member: String },
+    /// Remove a member from a Kanidm group
+    #[command(aliases = ["delete", "remove"])]
+    Rm { group: String, member: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Oauth2Command {
     /// List Kanidm OAuth2 / OIDC clients
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Show one Kanidm OAuth2 / OIDC client
-    Get { name: String },
-    /// Create a public OAuth2 / OIDC client
-    CreatePublic {
+    #[command(aliases = ["get", "info", "view"])]
+    Show { name: String },
+    /// Create an OAuth2 / OIDC client (confidential by default, or --public)
+    #[command(aliases = ["add", "new"])]
+    Create {
         name: String,
         display_name: String,
         origin: String,
-    },
-    /// Create a confidential OAuth2 / OIDC client
-    CreateBasic {
-        name: String,
-        display_name: String,
-        origin: String,
+        #[arg(long)]
+        public: bool,
     },
     /// Fetch basic secret for an OAuth2 client
-    ShowSecret { name: String },
+    #[command(alias = "show-secret")]
+    Secret { name: String },
     /// Delete an OAuth2 / OIDC client
-    Delete { name: String },
+    #[command(aliases = ["delete", "remove"])]
+    Rm { name: String },
 }
 
-pub async fn run_user(api: &ApiClient, cmd: UserCommand) -> Result<()> {
+pub async fn run(api: &ApiClient, global: &GlobalArgs, cmd: IdmCommand) -> Result<()> {
     match cmd {
-        UserCommand::List => print_json(&api.get_json("/v1/person").await?),
-        UserCommand::Get { name } => {
-            print_json(&api.get_json(&format!("/v1/person/{name}")).await?)
+        IdmCommand::User { command } => run_user(api, global, command).await,
+        IdmCommand::Group { command } => run_group(api, global, command).await,
+        IdmCommand::Oauth2 { command } => run_oauth2(api, global, command).await,
+    }
+}
+
+fn first_attr<'a>(entry: &'a Value, attr: &str) -> &'a str {
+    entry
+        .get("attrs")
+        .and_then(|a| a.get(attr))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .unwrap_or("-")
+}
+
+pub async fn run_user(api: &ApiClient, global: &GlobalArgs, cmd: UserCommand) -> Result<()> {
+    match cmd {
+        UserCommand::Ls => {
+            let val = api.get_json("/v1/person").await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["NAME", "DISPLAY_NAME", "UUID"]);
+                if let Some(arr) = val.as_array() {
+                    for row in arr {
+                        t.row([
+                            first_attr(row, "name"),
+                            first_attr(row, "displayname"),
+                            first_attr(row, "uuid"),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
+        UserCommand::Show { name } => {
+            let val = api.get_json(&format!("/v1/person/{name}")).await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Name", first_attr(&val, "name").to_owned()),
+                        ("Display Name", first_attr(&val, "displayname").to_owned()),
+                        ("UUID", first_attr(&val, "uuid").to_owned()),
+                    ],
+                    fmt,
+                );
+            })
         }
         UserCommand::Create { name, display_name } => {
             let dn = display_name.unwrap_or_else(|| name.clone());
@@ -72,63 +153,122 @@ pub async fn run_user(api: &ApiClient, cmd: UserCommand) -> Result<()> {
                     &json!({ "attrs": { "name": [name], "displayname": [dn] } }),
                 )
                 .await?;
-            print_json(&val)
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Created user", name)], fmt);
+            })
         }
-        UserCommand::Delete { name } => {
+        UserCommand::Rm { name } => {
             api.delete(&format!("/v1/person/{name}")).await?;
-            eprintln!("Deleted user {name}");
-            Ok(())
+            let out = json!({ "deleted": name });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Deleted user", name)], fmt);
+            })
         }
     }
 }
 
-pub async fn run_group(api: &ApiClient, cmd: GroupCommand) -> Result<()> {
+pub async fn run_group(api: &ApiClient, global: &GlobalArgs, cmd: GroupCommand) -> Result<()> {
     match cmd {
-        GroupCommand::List => print_json(&api.get_json("/v1/group").await?),
+        GroupCommand::Ls => {
+            let val = api.get_json("/v1/group").await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["NAME", "UUID"]);
+                if let Some(arr) = val.as_array() {
+                    for row in arr {
+                        t.row([first_attr(row, "name"), first_attr(row, "uuid")]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
         GroupCommand::Create { name } => {
             let val = api
                 .post_json("/v1/group", &json!({ "attrs": { "name": [name] } }))
                 .await?;
-            print_json(&val)
+            emit_output(global, &val, |fmt| {
+                print_kv(&[("Created group", name)], fmt);
+            })
         }
-        GroupCommand::AddMember { group, member } => {
-            let val = api
-                .post_json(&format!("/v1/group/{group}/_attr/member"), &json!([member]))
-                .await?;
-            print_json(&val)
-        }
-        GroupCommand::RemoveMember { group, member } => {
-            let val = api
-                .request_json(
-                    reqwest::Method::DELETE,
-                    &format!("/v1/group/{group}/_attr/member"),
-                    Some(&json!([member])),
-                )
-                .await?;
-            print_json(&val)
-        }
-        GroupCommand::Delete { name } => {
+        GroupCommand::Member { command } => match command {
+            GroupMemberCommand::Add { group, member } => {
+                let val = api
+                    .post_json(&format!("/v1/group/{group}/_attr/member"), &json!([member]))
+                    .await?;
+                emit_output(global, &val, |fmt| {
+                    print_kv(&[("Group", group), ("Added", member)], fmt);
+                })
+            }
+            GroupMemberCommand::Rm { group, member } => {
+                let val = api
+                    .request_json(
+                        reqwest::Method::DELETE,
+                        &format!("/v1/group/{group}/_attr/member"),
+                        Some(&json!([member])),
+                    )
+                    .await?;
+                emit_output(global, &val, |fmt| {
+                    print_kv(&[("Group", group), ("Removed", member)], fmt);
+                })
+            }
+        },
+        GroupCommand::Rm { name } => {
             api.delete(&format!("/v1/group/{name}")).await?;
-            eprintln!("Deleted group {name}");
-            Ok(())
+            let out = json!({ "deleted": name });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Deleted group", name)], fmt);
+            })
         }
     }
 }
 
-pub async fn run_oauth2(api: &ApiClient, cmd: Oauth2Command) -> Result<()> {
+pub async fn run_oauth2(api: &ApiClient, global: &GlobalArgs, cmd: Oauth2Command) -> Result<()> {
     match cmd {
-        Oauth2Command::List => print_json(&api.get_json("/v1/oauth2").await?),
-        Oauth2Command::Get { name } => {
-            print_json(&api.get_json(&format!("/v1/oauth2/{name}")).await?)
+        Oauth2Command::Ls => {
+            let val = api.get_json("/v1/oauth2").await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["NAME", "DISPLAY_NAME", "ORIGIN"]);
+                if let Some(arr) = val.as_array() {
+                    for row in arr {
+                        t.row([
+                            first_attr(row, "name"),
+                            first_attr(row, "displayname"),
+                            first_attr(row, "oauth2_rs_origin_landing"),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
         }
-        Oauth2Command::CreatePublic {
+        Oauth2Command::Show { name } => {
+            let val = api.get_json(&format!("/v1/oauth2/{name}")).await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Name", first_attr(&val, "name").to_owned()),
+                        ("Display Name", first_attr(&val, "displayname").to_owned()),
+                        (
+                            "Origin",
+                            first_attr(&val, "oauth2_rs_origin_landing").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        Oauth2Command::Create {
             name,
             display_name,
             origin,
+            public,
         } => {
+            let path = if public {
+                "/v1/oauth2/_public"
+            } else {
+                "/v1/oauth2/_basic"
+            };
             let val = api
                 .post_json(
-                    "/v1/oauth2/_public",
+                    path,
                     &json!({
                         "attrs": {
                             "name": [name],
@@ -138,35 +278,34 @@ pub async fn run_oauth2(api: &ApiClient, cmd: Oauth2Command) -> Result<()> {
                     }),
                 )
                 .await?;
-            print_json(&val)
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("OAuth2 Client", name),
+                        ("Type", if public { "public" } else { "basic" }.to_owned()),
+                    ],
+                    fmt,
+                );
+            })
         }
-        Oauth2Command::CreateBasic {
-            name,
-            display_name,
-            origin,
-        } => {
+        Oauth2Command::Secret { name } => {
             let val = api
-                .post_json(
-                    "/v1/oauth2/_basic",
-                    &json!({
-                        "attrs": {
-                            "name": [name],
-                            "displayname": [display_name],
-                            "oauth2_rs_origin_landing": [origin],
-                        }
-                    }),
-                )
+                .get_json(&format!("/v1/oauth2/{name}/_basic_secret"))
                 .await?;
-            print_json(&val)
+            emit_output(global, &val, |fmt| {
+                let sec = val
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| val.to_string());
+                print_kv(&[("Client", name), ("Secret", sec)], fmt);
+            })
         }
-        Oauth2Command::ShowSecret { name } => print_json(
-            &api.get_json(&format!("/v1/oauth2/{name}/_basic_secret"))
-                .await?,
-        ),
-        Oauth2Command::Delete { name } => {
+        Oauth2Command::Rm { name } => {
             api.delete(&format!("/v1/oauth2/{name}")).await?;
-            eprintln!("Deleted OAuth2 client {name}");
-            Ok(())
+            let out = json!({ "deleted": name });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Deleted OAuth2 client", name)], fmt);
+            })
         }
     }
 }

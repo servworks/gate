@@ -1,6 +1,6 @@
 [package]
 name = "oath"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -14,9 +14,10 @@ ssh = ["flows", "dep:ssh-key"]
 http = ["dep:http"]
 tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
 client = ["dep:url", "dep:reqwest", "dep:tempfile", "dep:toml", "dep:libc", "dep:tokio"]
+cli = ["client", "dep:clap", "dep:clap_complete"]
 s3 = ["dep:url", "dep:reqwest", "dep:tokio", "dep:aes-gcm"]
 otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
-full = ["flows", "ssh", "http", "tls", "client", "s3"]
+full = ["flows", "ssh", "http", "tls", "client", "cli", "s3"]
 
 [dependencies]
 anyhow = "1"
@@ -37,6 +38,8 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 
 aes-gcm = { version = "0.11", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+clap_complete = { version = "4", optional = true }
 http = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 opentelemetry = { version = "0.33", optional = true }

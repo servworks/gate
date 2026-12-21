@@ -22,7 +22,65 @@ use tokio::{
 };
 use url::Url;
 
-use crate::token::unix_now;
+use crate::{
+    credentials::{
+        CredentialHelperConfig, CredentialStore, get_cached_exchanged_token,
+        legacy_config_sessions_path, put_cached_exchanged_token, state_dir,
+    },
+    token::unix_now,
+};
+
+#[derive(Debug, Clone)]
+pub struct HttpApiError {
+    pub status: StatusCode,
+    pub code: Option<String>,
+    pub message: String,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(ref c) = self.code {
+            write!(f, "server returned {} ({c}): {}", self.status, self.message)
+        } else {
+            write!(f, "server returned {}: {}", self.status, self.message)
+        }
+    }
+}
+
+impl std::error::Error for HttpApiError {}
+
+impl HttpApiError {
+    pub fn from_response(status: StatusCode, body: String) -> Self {
+        let mut code = None;
+        let mut message = body.trim().to_owned();
+        if let Ok(val) = serde_json::from_str::<Value>(&body) {
+            if let Some(obj) = val.get("error").and_then(Value::as_object) {
+                code = obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Some(m) = obj.get("message").and_then(Value::as_str) {
+                    message = m.to_owned();
+                }
+            } else {
+                code = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if let Some(m) = val.get("message").and_then(Value::as_str) {
+                    message = m.to_owned();
+                }
+            }
+        }
+        Self {
+            status,
+            code,
+            message,
+            body,
+        }
+    }
+}
 
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 
@@ -73,19 +131,70 @@ impl ClientApp {
 pub struct ClientConfig {
     #[serde(default)]
     pub default_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_helper: Option<CredentialHelperConfig>,
     #[serde(default)]
     pub servers: BTreeMap<String, ServerProfile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceDirectory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub services: BTreeMap<String, String>,
+}
+
+impl ServiceDirectory {
+    pub fn default_path() -> Result<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("servworks/services.toml"));
+        }
+        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+        Ok(PathBuf::from(home).join(".config/servworks/services.toml"))
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading service directory {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn load_default() -> Result<Self> {
+        Self::load(&Self::default_path()?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        save_toml_atomic_0600(path, self)
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        self.save(&Self::default_path()?)
+    }
+
+    pub fn url_for(&self, service: &str) -> Option<&str> {
+        self.services.get(service).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerProfile {
     pub url: Url,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_helper: Option<CredentialHelperConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_key: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub insecure_http: bool,
 }
@@ -102,11 +211,21 @@ impl ServerProfile {
             token,
             token_file: None,
             issuer: None,
+            credential_helper: None,
+            credential_key: None,
             insecure_http,
         })
     }
 
     pub fn resolved_token(&self) -> Result<Option<String>> {
+        self.resolved_token_for(None, None)
+    }
+
+    pub fn resolved_token_for(
+        &self,
+        app: Option<ClientApp>,
+        profile_name: Option<&str>,
+    ) -> Result<Option<String>> {
         if let Some(ref tok) = self.token {
             let t = tok.trim();
             if !t.is_empty() {
@@ -121,16 +240,98 @@ impl ServerProfile {
                 return Ok(Some(t.to_owned()));
             }
         }
-        if let Some(ref issuer) = self.issuer
-            && let Ok(Some(sess)) = OathSessionStore::load_default().map(|s| s.get_valid(issuer))
+        let store = CredentialStore::new(self.credential_helper.as_ref());
+        if let (Some(app), Some(name)) = (app, profile_name)
+            && let Ok(Some(tok)) =
+                store.get_profile_token(app.name, name, self.credential_key.as_deref())
         {
-            return Ok(Some(sess.token));
+            return Ok(Some(tok));
+        }
+        if let Some(ref issuer) = self.issuer {
+            if let Ok(Some(rec)) = store.get_issuer_session(issuer) {
+                return Ok(Some(rec.token));
+            }
+            if let Ok(Some(sess)) = OathSessionStore::load_default().map(|s| s.get_valid(issuer)) {
+                return Ok(Some(sess.token));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn resolved_token_async(
+        &self,
+        app: ClientApp,
+        profile_name: &str,
+        audience: &str,
+    ) -> Result<Option<String>> {
+        if let Some(ref tok) = self.token {
+            let t = tok.trim();
+            if !t.is_empty() {
+                return Ok(Some(t.to_owned()));
+            }
+        }
+        if let Some(ref path) = self.token_file {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("reading token_file {}", path.display()))?;
+            let t = raw.trim();
+            if !t.is_empty() {
+                return Ok(Some(t.to_owned()));
+            }
+        }
+        let store = CredentialStore::new(self.credential_helper.as_ref());
+        if let Ok(Some(tok)) =
+            store.get_profile_token(app.name, profile_name, self.credential_key.as_deref())
+        {
+            return Ok(Some(tok));
+        }
+        let issuer = self
+            .issuer
+            .clone()
+            .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer));
+        if let Some(ref iss) = issuer {
+            let gate_tok = store
+                .get_issuer_session(iss)
+                .ok()
+                .flatten()
+                .map(|r| r.token)
+                .or_else(|| {
+                    OathSessionStore::load_default()
+                        .ok()
+                        .and_then(|s| s.get_valid(iss))
+                        .map(|s| s.token)
+                });
+            if let Some(subject_token) = gate_tok {
+                if audience == "gate"
+                    || iss.trim_end_matches('/') == self.url.as_str().trim_end_matches('/')
+                {
+                    return Ok(Some(subject_token));
+                }
+                if let Ok(Some(cached)) = get_cached_exchanged_token(iss, audience) {
+                    return Ok(Some(cached));
+                }
+                let exchange_url =
+                    format!("{}/api/v1/auth/token-exchange", iss.trim_end_matches('/'));
+                let exchanger = TokenExchanger::new(
+                    exchange_url,
+                    subject_token.clone(),
+                    audience.to_owned(),
+                    Some(900),
+                )?;
+                match exchanger.get_token().await {
+                    Ok(exchanged) => {
+                        let (exp, _) = decode_jwt_exp_sub(&exchanged);
+                        let _ = put_cached_exchanged_token(iss, audience, &exchanged, exp);
+                        return Ok(Some(exchanged));
+                    }
+                    Err(_) => return Ok(Some(subject_token)),
+                }
+            }
         }
         Ok(None)
     }
 }
 
-/// Optional issuer-keyed CLI SSO session stored at `$XDG_CONFIG_HOME/oath/sessions.toml` (mode 0600).
+/// Issuer-keyed CLI SSO session stored at `$XDG_STATE_HOME/oath/sessions.toml` (mode 0600).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedIssuerSession {
     pub token: String,
@@ -147,13 +348,7 @@ pub struct OathSessionStore {
 
 impl OathSessionStore {
     pub fn default_path() -> Result<PathBuf> {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-            && !xdg.is_empty()
-        {
-            return Ok(PathBuf::from(xdg).join("oath/sessions.toml"));
-        }
-        let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-        Ok(PathBuf::from(home).join(".config/oath/sessions.toml"))
+        Ok(state_dir()?.join("sessions.toml"))
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -167,7 +362,15 @@ impl OathSessionStore {
 
     pub fn load_default() -> Result<Self> {
         let p = Self::default_path()?;
-        Self::load(&p)
+        if p.exists() {
+            return Self::load(&p);
+        }
+        if let Ok(legacy) = legacy_config_sessions_path()
+            && legacy.exists()
+        {
+            return Self::load(&legacy);
+        }
+        Ok(Self::default())
     }
 
     pub fn get_valid(&self, issuer: &str) -> Option<CachedIssuerSession> {
@@ -203,7 +406,31 @@ impl OathSessionStore {
         save_toml_atomic_0600(path, &store)
     }
 
-    /// Saves a JWT into the default `$XDG_CONFIG_HOME/oath/sessions.toml`, extracting `exp`/`sub` automatically.
+    pub fn remove_session(path: &Path, issuer: &str) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut store = Self::load(path)?;
+        let key = issuer.trim_end_matches('/');
+        let removed = store.issuers.remove(issuer).is_some()
+            | store.issuers.remove(key).is_some()
+            | store.issuers.remove(&format!("{key}/")).is_some();
+        if removed {
+            save_toml_atomic_0600(path, &store)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn remove_default(issuer: &str) -> Result<bool> {
+        let a = Self::remove_session(&Self::default_path()?, issuer)?;
+        let b = legacy_config_sessions_path()
+            .ok()
+            .and_then(|p| Self::remove_session(&p, issuer).ok())
+            .unwrap_or(false);
+        Ok(a || b)
+    }
+
+    /// Saves a JWT into `$XDG_STATE_HOME/oath/sessions.toml`, extracting `exp`/`sub` automatically.
     pub fn save_default_jwt(issuer_url: &str, token: &str) -> Result<()> {
         let path = Self::default_path()?;
         let (exp, sub) = decode_jwt_exp_sub(token);
@@ -217,7 +444,7 @@ impl OathSessionStore {
     }
 }
 
-fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
+pub(crate) fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
     let Some(payload_b64) = token.split('.').nth(1) else {
         return (unix_now().saturating_add(86_400), None);
     };
@@ -324,7 +551,7 @@ impl TokenExchanger {
     }
 }
 
-fn save_toml_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn save_toml_atomic_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let target = resolve_save_target(path)?;
     let parent = target
         .parent()
@@ -434,49 +661,103 @@ impl ClientConfig {
     }
 
     pub fn selected(&self, app: ClientApp, override_server: Option<&str>) -> Result<ServerProfile> {
-        let env_url = std::env::var(app.env_url())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let env_token = std::env::var(app.env_token())
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        if let Some(url_str) = env_url {
-            let url = Url::parse(&url_str)
-                .with_context(|| format!("parsing {} {url_str:?}", app.env_url()))?;
+        let (_, prof) = self.selected_with_overrides(app, override_server, None, None)?;
+        Ok(prof)
+    }
+
+    pub fn selected_with_overrides(
+        &self,
+        app: ClientApp,
+        override_server: Option<&str>,
+        override_url: Option<&str>,
+        override_token: Option<&str>,
+    ) -> Result<(String, ServerProfile)> {
+        let explicit_url = override_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var(app.env_url())
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let explicit_token = override_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var(app.env_token())
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(url_str) = explicit_url {
+            let url =
+                Url::parse(&url_str).with_context(|| format!("parsing server URL {url_str:?}"))?;
             let insecure = is_loopback_host(url.host_str());
             validate_server_url(&url, insecure)?;
-            return Ok(ServerProfile {
-                url,
-                token: env_token,
-                token_file: None,
-                issuer: None,
-                insecure_http: insecure,
-            });
+            let dir_issuer = ServiceDirectory::load_default().ok().and_then(|d| d.issuer);
+            return Ok((
+                "override".to_owned(),
+                ServerProfile {
+                    url,
+                    token: explicit_token,
+                    token_file: None,
+                    issuer: dir_issuer,
+                    credential_helper: self.credential_helper.clone(),
+                    credential_key: None,
+                    insecure_http: insecure,
+                },
+            ));
         }
 
         let env_server = std::env::var(app.env_server())
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let name = override_server
+        if let Some(name) = override_server
             .or(env_server.as_deref())
             .or(self.default_server.as_deref())
-            .ok_or_else(|| {
-                anyhow!(
-                    "no server configured; run `{} login <name> <url>` or set {}",
-                    app.name,
-                    app.env_url()
-                )
-            })?;
-        let mut profile = self
-            .servers
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow!("server profile {name:?} not found in client config"))?;
-        if let Some(tok) = env_token {
-            profile.token = Some(tok);
+        {
+            let mut profile = self
+                .servers
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow!("server profile {name:?} not found in client config"))?;
+            if profile.credential_helper.is_none() {
+                profile.credential_helper = self.credential_helper.clone();
+            }
+            if let Some(tok) = explicit_token {
+                profile.token = Some(tok);
+            }
+            validate_server_url(&profile.url, profile.insecure_http)?;
+            return Ok((name.to_owned(), profile));
         }
-        validate_server_url(&profile.url, profile.insecure_http)?;
-        Ok(profile)
+
+        if let Ok(dir) = ServiceDirectory::load_default()
+            && let Some(svc_url) = dir.url_for(app.name)
+        {
+            let url = Url::parse(svc_url)
+                .with_context(|| format!("parsing service directory URL {svc_url:?}"))?;
+            let insecure = is_loopback_host(url.host_str());
+            validate_server_url(&url, insecure)?;
+            return Ok((
+                "default".to_owned(),
+                ServerProfile {
+                    url,
+                    token: explicit_token,
+                    token_file: None,
+                    issuer: dir.issuer,
+                    credential_helper: self.credential_helper.clone(),
+                    credential_key: None,
+                    insecure_http: insecure,
+                },
+            ));
+        }
+
+        bail!(
+            "no server configured; run `{} auth login <name> <url>` or set {}",
+            app.name,
+            app.env_url()
+        )
     }
 
     pub fn set_default(&mut self, name: &str) -> Result<()> {
@@ -486,6 +767,14 @@ impl ClientConfig {
         );
         self.default_server = Some(name.to_owned());
         Ok(())
+    }
+
+    pub fn remove_profile(&mut self, name: &str) -> bool {
+        let removed = self.servers.remove(name).is_some();
+        if self.default_server.as_deref() == Some(name) {
+            self.default_server = self.servers.keys().next().cloned();
+        }
+        removed
     }
 }
 
@@ -515,10 +804,37 @@ impl ApiClient {
         })
     }
 
+    pub async fn from_profile_async(
+        app: ClientApp,
+        profile_name: &str,
+        profile: &ServerProfile,
+        audience: &str,
+    ) -> Result<Self> {
+        validate_server_url(&profile.url, profile.insecure_http)?;
+        let http = build_http_client(Duration::from_secs(60))?;
+        let token = profile
+            .resolved_token_async(app, profile_name, audience)
+            .await?;
+        Ok(Self {
+            base_url: profile.url.clone(),
+            token,
+            http,
+        })
+    }
+
     pub fn endpoint(&self, path: &str) -> Result<Url> {
         let base = self.base_url.as_str().trim_end_matches('/');
         let rel = path.trim_start_matches('/');
         Url::parse(&format!("{base}/{rel}")).context("building endpoint URL")
+    }
+
+    pub fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
+        let url = self.endpoint(path)?;
+        let mut req = self.http.request(method, url);
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        Ok(req)
     }
 
     pub async fn request_json<B: Serialize + ?Sized>(
@@ -551,6 +867,10 @@ impl ApiClient {
         self.request_json(Method::PUT, path, Some(body)).await
     }
 
+    pub async fn patch_json<B: Serialize + ?Sized>(&self, path: &str, body: &B) -> Result<Value> {
+        self.request_json(Method::PATCH, path, Some(body)).await
+    }
+
     pub async fn delete(&self, path: &str) -> Result<()> {
         let url = self.endpoint(path)?;
         let mut req = self.http.delete(url);
@@ -563,7 +883,7 @@ impl ApiClient {
         }
         let status = resp.status();
         let text = read_bounded(resp, 64 * 1024).await.unwrap_or_default();
-        bail!("server returned {status}: {text}")
+        Err(HttpApiError::from_response(status, text).into())
     }
 }
 
@@ -574,7 +894,7 @@ pub async fn parse_json_response(resp: Response) -> Result<Value> {
         return Ok(Value::Null);
     }
     if !status.is_success() {
-        bail!("server returned {status}: {text}");
+        return Err(HttpApiError::from_response(status, text).into());
     }
     serde_json::from_str(&text).with_context(|| format!("parsing JSON response: {text}"))
 }
@@ -1004,13 +1324,12 @@ mod tests {
 
         let reloaded = ClientConfig::load(&link).unwrap();
         assert_eq!(reloaded.default_server.as_deref(), Some("local"));
-        assert_eq!(
-            reloaded.servers["local"]
-                .resolved_token()
-                .unwrap()
-                .as_deref(),
-            Some("tok123")
+        assert!(
+            reloaded.servers["local"].token.is_none(),
+            "inline tokens must never be serialized to config.toml"
         );
+        let raw = fs::read_to_string(&target).unwrap();
+        assert!(!raw.contains("tok123"));
     }
 
     #[test]

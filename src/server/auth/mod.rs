@@ -125,6 +125,16 @@ pub async fn authenticate_bearer(state: &AppState, token: &str) -> Result<Identi
     })
 }
 
+pub(crate) async fn identity_from_groups_pub(
+    state: &AppState,
+    sub: String,
+    groups: Vec<String>,
+    base_admin: bool,
+    method: AuthMethod,
+) -> Result<Identity, ApiError> {
+    identity_from_groups(state, sub, groups, base_admin, method).await
+}
+
 async fn identity_from_groups(
     state: &AppState,
     sub: String,

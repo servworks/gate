@@ -2,6 +2,8 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 
 use crate::server::{
     config::Config,
@@ -133,30 +135,28 @@ pub enum KanidmAdminCommand {
     /// Restore embedded Kanidm database from a backup file
     Restore { input: PathBuf },
     /// Recover a built-in account (admin / idm_admin) over the live admin socket
-    RecoverAccount {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
+    RecoverAccount { name: String },
     /// Rename embedded Kanidm domain offline to match server.toml
     DomainRename,
 }
 
-pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> {
+pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
     if let AdminCommand::Token {
         command: TokenAdminCommand::Keygen { alg, out },
     } = cmd
     {
-        return run_token_keygen(alg, out);
+        return run_token_keygen(global, alg, out);
     }
     if let AdminCommand::Token {
         command: TokenAdminCommand::Rotate { out },
     } = cmd
     {
-        return run_token_rotate(&out);
+        return run_token_rotate(global, &out);
     }
 
-    let path = config_path
+    let path = global
+        .config
+        .clone()
         .or_else(|| std::env::var_os("GATE_SERVER_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("server.toml"));
     let cfg = Config::load(&path)?;
@@ -171,8 +171,8 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 let pk = verifier
                     .mldsa65_public_key_b64()
                     .ok_or_else(|| anyhow!("no ML-DSA-65 key is configured"))?;
-                println!("{pk}");
-                Ok(())
+                let out = json!({ "mldsa65_public_key": pk });
+                emit_output(global, &out, |_| println!("{pk}"))
             }
             TokenAdminCommand::Create {
                 sub,
@@ -195,14 +195,10 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 } else if !pol_auds.is_empty() {
                     pol_auds
                 } else {
-                    vec![
-                        "bank".into(),
-                        "cast".into(),
-                        "silo".into(),
-                        "veco".into(),
-                        "warp".into(),
-                        "gate".into(),
-                    ]
+                    oath::claims::DEFAULT_AUDIENCES
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
                 };
                 let (encoded, issued, used_alg) =
                     verifier.issue(sub.clone(), ttl, final_auds.clone(), claims, alg)?;
@@ -216,18 +212,40 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                     issued.exp as i64,
                 )
                 .await?;
-                println!("{encoded}");
-                eprintln!(
-                    "jti={} sub={} alg={} expires_at={}",
-                    issued.jti, issued.sub, used_alg, issued.exp
-                );
-                Ok(())
+                let out = json!({
+                    "token": encoded,
+                    "jti": issued.jti,
+                    "sub": issued.sub,
+                    "alg": used_alg.as_str(),
+                    "audiences": final_auds,
+                    "expires_at": issued.exp,
+                });
+                emit_output(global, &out, |_| {
+                    println!("{encoded}");
+                    eprintln!(
+                        "jti={} sub={} alg={} expires_at={}",
+                        issued.jti, issued.sub, used_alg, issued.exp
+                    );
+                })
             }
             TokenAdminCommand::List => {
                 let db = DbPool::connect(&cfg.database.url).await?;
                 let rows = tokens::list(&db, None).await?;
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                Ok(())
+                emit_output(global, &rows, |fmt| {
+                    let mut t =
+                        Table::new(&["JTI", "SUBJECT", "NAME", "ALG", "EXPIRES", "REVOKED"]);
+                    for r in &rows {
+                        t.row([
+                            r.jti.as_str(),
+                            r.subject.as_str(),
+                            r.name.as_str(),
+                            r.alg.as_str(),
+                            &r.expires_at.to_string(),
+                            if r.revoked_at.is_some() { "yes" } else { "no" },
+                        ]);
+                    }
+                    t.print(fmt);
+                })
             }
             TokenAdminCommand::Revoke { jti } => {
                 let db = DbPool::connect(&cfg.database.url).await?;
@@ -271,8 +289,10 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                     )
                     .await;
                 }
-                eprintln!("Revoked token {jti}");
-                Ok(())
+                let out = json!({ "revoked": jti });
+                emit_output(global, &out, |fmt| {
+                    print_kv(&[("Revoked", jti)], fmt);
+                })
             }
         },
         AdminCommand::Policy { command } => {
@@ -280,8 +300,18 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
             match command {
                 PolicyAdminCommand::List => {
                     let rows = policies::list(&db).await?;
-                    println!("{}", serde_json::to_string_pretty(&rows)?);
-                    Ok(())
+                    emit_output(global, &rows, |fmt| {
+                        let mut t = Table::new(&["GROUP", "ADMIN", "AUDIENCES", "DESCRIPTION"]);
+                        for r in &rows {
+                            t.row([
+                                r.group_name.as_str(),
+                                if r.admin { "true" } else { "false" },
+                                &r.audiences.join(","),
+                                r.description.as_str(),
+                            ]);
+                        }
+                        t.print(fmt);
+                    })
                 }
                 PolicyAdminCommand::Set {
                     group,
@@ -297,17 +327,23 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                     let row =
                         policies::upsert(&db, &group, &description, admin, &audiences, &claims)
                             .await?;
-                    println!("{}", serde_json::to_string_pretty(&row)?);
-                    Ok(())
+                    emit_output(global, &row, |fmt| {
+                        print_kv(
+                            &[
+                                ("Group", row.group_name.clone()),
+                                ("Admin", row.admin.to_string()),
+                                ("Description", row.description.clone()),
+                            ],
+                            fmt,
+                        );
+                    })
                 }
                 PolicyAdminCommand::Delete { group } => {
                     let deleted = policies::delete(&db, &group).await?;
-                    if deleted {
-                        eprintln!("Deleted policy for group {group}");
-                    } else {
-                        eprintln!("No policy found for group {group}");
-                    }
-                    Ok(())
+                    let out = json!({ "group": group, "deleted": deleted });
+                    emit_output(global, &out, |fmt| {
+                        print_kv(&[("Group", group), ("Deleted", deleted.to_string())], fmt);
+                    })
                 }
             }
         }
@@ -389,19 +425,10 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 KanidmAdminCommand::Restore { input } => {
                     kanidmd_core::restore_server_core(&kcfg, &input).await;
                 }
-                KanidmAdminCommand::RecoverAccount { name, json } => {
+                KanidmAdminCommand::RecoverAccount { name } => {
                     let password = recover_account_via_socket(&kcfg.adminbindpath, &name).await?;
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string(&serde_json::json!({
-                                "account": name,
-                                "password": password,
-                            }))?
-                        );
-                    } else {
-                        println!("{password}");
-                    }
+                    let out = json!({ "account": name, "password": password });
+                    emit_output(global, &out, |_| println!("{password}"))?;
                 }
                 KanidmAdminCommand::DomainRename => {
                     kanidmd_core::domain_rename_core(&kcfg).await;
@@ -469,26 +496,42 @@ async fn recover_account_via_socket(sock_path: &str, name: &str) -> Result<Strin
     }
 }
 
-fn run_token_rotate(out: &std::path::Path) -> Result<()> {
+fn run_token_rotate(global: &GlobalArgs, out: &std::path::Path) -> Result<()> {
     let (seed, pk) = generate_mldsa65_keypair_b64();
     write_secret_file(out, &seed)?;
     let pub_path = out.with_extension("pub");
     std::fs::write(&pub_path, format!("{pk}\n"))
         .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
-    eprintln!(
-        "Generated replacement ML-DSA-65 keypair:\n  secret: {}\n  pubkey: {}\n\nZero-downtime rotation steps:\n  1. Keep old public key in [auth.token] verify-mldsa65-pubkey-files\n  2. Point mldsa65-secret-file at {}\n  3. Reload gate (both old and new kids appear in /.well-known/servworks-pq-jwks.json)\n  4. After max token TTL expires, remove the old pubkey from verify-mldsa65-pubkey-files",
-        out.display(),
-        pub_path.display(),
-        out.display()
-    );
-    Ok(())
+    let val = json!({
+        "alg": "ML-DSA-65",
+        "secret_path": out.display().to_string(),
+        "pubkey_path": pub_path.display().to_string(),
+        "public_key": pk,
+    });
+    emit_output(global, &val, |_| {
+        eprintln!(
+            "Generated replacement ML-DSA-65 keypair:\n  secret: {}\n  pubkey: {}\n\nZero-downtime rotation steps:\n  1. Keep old public key in [auth.token] verify-mldsa65-pubkey-files\n  2. Point mldsa65-secret-file at {}\n  3. Reload gate (both old and new kids appear in /.well-known/servworks-pq-jwks.json)\n  4. After max token TTL expires, remove the old pubkey from verify-mldsa65-pubkey-files",
+            out.display(),
+            pub_path.display(),
+            out.display()
+        );
+    })
 }
 
-fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
+fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
     match alg {
         TokenAlg::Hs512 => {
             let key = generate_hs512_key_b64();
-            write_secret_or_stdout(out.as_deref(), &key)
+            if let Some(ref path) = out {
+                write_secret_file(path, &key)?;
+                let val = json!({ "alg": "HS512", "path": path.display().to_string() });
+                emit_output(global, &val, |_| {
+                    eprintln!("Wrote secret to {}", path.display())
+                })
+            } else {
+                let val = json!({ "alg": "HS512", "key": key });
+                emit_output(global, &val, |_| println!("{key}"))
+            }
         }
         TokenAlg::MlDsa65 => {
             let (seed, pk) = generate_mldsa65_keypair_b64();
@@ -497,22 +540,29 @@ fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
                 let pub_path = path.with_extension("pub");
                 std::fs::write(&pub_path, format!("{pk}\n"))
                     .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
-                eprintln!(
-                    "Wrote private seed to {} and public key to {}",
-                    path.display(),
-                    pub_path.display()
-                );
+                let val = json!({
+                    "alg": "ML-DSA-65",
+                    "secret_path": path.display().to_string(),
+                    "pubkey_path": pub_path.display().to_string(),
+                    "public_key": pk,
+                });
+                emit_output(global, &val, |_| {
+                    eprintln!(
+                        "Wrote private seed to {} and public key to {}",
+                        path.display(),
+                        pub_path.display()
+                    );
+                })
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "alg": "ML-DSA-65",
-                        "seed": seed,
-                        "public_key": pk,
-                    }))?
-                );
+                let val = json!({
+                    "alg": "ML-DSA-65",
+                    "seed": seed,
+                    "public_key": pk,
+                });
+                emit_output(global, &val, |_| {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                })
             }
-            Ok(())
         }
         TokenAlg::Hs256 => {
             anyhow::bail!("HS256 is legacy verify-only; generate HS512 or ML-DSA-65 keys instead")
@@ -520,29 +570,6 @@ fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
     }
 }
 
-fn write_secret_or_stdout(out: Option<&std::path::Path>, content: &str) -> Result<()> {
-    match out {
-        Some(path) => {
-            write_secret_file(path, content)?;
-            eprintln!("Wrote secret to {}", path.display());
-            Ok(())
-        }
-        None => {
-            println!("{content}");
-            Ok(())
-        }
-    }
-}
-
 fn write_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, format!("{content}\n"))
-        .with_context(|| format!("writing secret file {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    oath::token::write_secret_file(path, &format!("{content}\n"))
 }

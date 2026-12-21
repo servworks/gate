@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/tokens/revoke-all", post(revoke_all_my_tokens))
-        .route("/api/v1/tokens/{jti}", delete(revoke_token))
+        .route("/api/v1/tokens/{jti}", get(get_token).delete(revoke_token))
         .route("/api/v1/revocations", get(list_revocations))
 }
 
@@ -71,16 +71,43 @@ struct CreateTokenRequest {
     claims: ServworksClaims,
 }
 
+async fn get_token(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(jti): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = identity.require_signed_in()?;
+    let rec = tokens::get(&state.db, &jti)
+        .await
+        .map_err(ApiError::Internal)?
+        .ok_or_else(|| ApiError::NotFound("token not found".into()))?;
+    if !identity.allows(GatePermission::TokensRead) && rec.subject != sub {
+        return Err(ApiError::Forbidden(
+            "insufficient permissions to view token".into(),
+        ));
+    }
+    Ok(Json(
+        serde_json::to_value(rec).map_err(|e| ApiError::Internal(e.into()))?,
+    ))
+}
+
 async fn create_token(
     State(state): State<AppState>,
     identity: Identity,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     identity.require(GatePermission::TokensWrite)?;
-    if req.claims.admin && !identity.admin {
-        return Err(ApiError::Forbidden(
-            "only admins may mint admin tokens".into(),
-        ));
+    if !identity.admin {
+        if req.claims.admin || req.claims.gate_access().admin {
+            return Err(ApiError::Forbidden(
+                "only admins may mint admin tokens".into(),
+            ));
+        }
+        if !identity.claims.is_subset_of(false, &req.claims) {
+            return Err(ApiError::Forbidden(
+                "requested token claims exceed caller permissions".into(),
+            ));
+        }
     }
     let verifier = state
         .token_verifier

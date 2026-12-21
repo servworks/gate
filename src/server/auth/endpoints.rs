@@ -15,8 +15,9 @@ use crate::server::{
     api::ApiError,
     auth::Identity,
     db::{
+        policies,
         ssh_keys::{self, StoredScope},
-        tokens,
+        tokens::{self, JtiStatus},
     },
     token::{ServworksClaims, TokenAlg},
 };
@@ -26,6 +27,7 @@ const DEFAULT_SSH_NAMESPACE: &str = "servworks-login:gate";
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/auth/whoami", get(whoami))
+        .route("/api/v1/auth/services", get(auth_services))
         .route("/api/v1/auth/cli-login", get(cli_login).post(cli_login))
         .route("/api/v1/auth/cli-exchange", post(cli_exchange))
         .route(
@@ -38,6 +40,37 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/forward", get(forward_auth))
         .route("/api/v1/auth/token", post(mint_session_token))
         .route("/api/v1/auth/token-exchange", post(token_exchange))
+}
+
+async fn auth_services(State(state): State<AppState>) -> Json<Value> {
+    let issuer = state
+        .config
+        .auth
+        .token
+        .as_ref()
+        .and_then(|t| t.issuer.clone())
+        .unwrap_or_else(|| state.config.origin.clone());
+    let mut services = serde_json::Map::new();
+    services.insert(
+        "gate".into(),
+        Value::String(state.config.origin.trim_end_matches('/').to_owned()),
+    );
+    for wh in &state.config.revocation.webhooks {
+        if let Ok(u) = url::Url::parse(&wh.url)
+            && let Some(host) = u.host_str()
+        {
+            let svc_origin = match u.port() {
+                Some(p) => format!("{}://{host}:{p}", u.scheme()),
+                None => format!("{}://{host}", u.scheme()),
+            };
+            let key = host.split('.').next().unwrap_or(host);
+            services.insert(key.to_owned(), Value::String(svc_origin));
+        }
+    }
+    Json(json!({
+        "issuer": issuer.trim_end_matches('/'),
+        "services": Value::Object(services),
+    }))
 }
 
 async fn whoami(
@@ -56,6 +89,9 @@ async fn whoami(
         "sub": sub,
         "admin": identity.admin,
         "groups": identity.groups,
+        "audiences": identity.audiences,
+        "jti": identity.jti,
+        "exp": identity.exp,
         "auth_method": identity.auth_method.as_str(),
         "service": "gate",
         "issuer": issuer,
@@ -98,6 +134,8 @@ async fn cli_login(
         groups: identity.groups,
         audiences: identity.audiences,
         claims: identity.claims,
+        parent_jti: identity.jti,
+        expires_at: identity.exp,
     };
     let code = state
         .auth_flows
@@ -161,15 +199,19 @@ async fn add_ssh_key(
 
     let audiences = match req.audiences {
         Some(requested) => {
-            if !identity.admin
-                && !identity.audiences.is_empty()
-                && !requested
-                    .iter()
-                    .all(|a| identity.audiences.iter().any(|allowed| allowed == a))
-            {
-                return Err(ApiError::Forbidden(
-                    "requested SSH key audiences exceed caller audiences".into(),
-                ));
+            if !identity.admin {
+                let allowed = |a: &String| {
+                    if identity.audiences.is_empty() {
+                        a == "gate"
+                    } else {
+                        identity.audiences.iter().any(|x| x == a)
+                    }
+                };
+                if !requested.iter().all(allowed) {
+                    return Err(ApiError::Forbidden(
+                        "requested SSH key audiences exceed caller audiences".into(),
+                    ));
+                }
             }
             requested
         }
@@ -179,7 +221,7 @@ async fn add_ssh_key(
     let scope = match req.claims {
         Some(requested) => {
             if !identity.admin {
-                if requested.admin {
+                if requested.admin || requested.gate_access().admin {
                     return Err(ApiError::Forbidden(
                         "cannot escalate SSH key to admin".into(),
                     ));
@@ -195,6 +237,8 @@ async fn add_ssh_key(
                 groups: identity.groups.clone(),
                 audiences,
                 claims: requested,
+                parent_jti: identity.jti.clone(),
+                expires_at: identity.exp,
             }
         }
         None => StoredScope {
@@ -202,6 +246,8 @@ async fn add_ssh_key(
             groups: identity.groups.clone(),
             audiences,
             claims: identity.claims.clone(),
+            parent_jti: identity.jti.clone(),
+            expires_at: identity.exp,
         },
     };
 
@@ -339,12 +385,62 @@ async fn ssh_verify(
         ));
     }
 
+    if let Some(ref pjti) = rec.scope.parent_jti
+        && matches!(
+            tokens::status(&state.db, pjti)
+                .await
+                .map_err(ApiError::Internal)?,
+            JtiStatus::Revoked
+        )
+    {
+        return Err(ApiError::Unauthorized(
+            "parent session for SSH key has been revoked".into(),
+        ));
+    }
+
+    let now = oath::token::unix_now();
+    let ttl_cap = if let Some(exp) = rec.scope.expires_at {
+        let rem = exp.saturating_sub(now);
+        if rem == 0 {
+            return Err(ApiError::Unauthorized(
+                "SSH key parent session expired".into(),
+            ));
+        }
+        Some(Duration::from_secs(rem))
+    } else {
+        None
+    };
+
+    let mut effective_scope = rec.scope.clone();
+    if !rec.scope.groups.is_empty() {
+        let (pol_admin, pol_auds, pol_claims) =
+            policies::resolve_for_groups(&state.db, &rec.scope.groups)
+                .await
+                .map_err(ApiError::Internal)?;
+        let live_admin = pol_admin
+            || rec
+                .scope
+                .groups
+                .iter()
+                .any(|g| g == &state.config.forward_auth.admin_group);
+        effective_scope.admin = rec.scope.admin && live_admin;
+        effective_scope.claims.admin = effective_scope.admin;
+        if !live_admin && !pol_claims.is_subset_of(false, &rec.scope.claims) {
+            effective_scope.claims = pol_claims;
+        }
+        if !live_admin && !pol_auds.is_empty() && !effective_scope.audiences.is_empty() {
+            effective_scope
+                .audiences
+                .retain(|a| pol_auds.iter().any(|p| p == a));
+        }
+    }
+
     mint_token_response(
         &state,
         &rec.subject,
         &format!("ssh:{}", rec.name),
-        rec.scope,
-        None,
+        effective_scope,
+        ttl_cap,
         None,
     )
     .await
@@ -467,9 +563,14 @@ async fn mint_session_token(
 
     let audiences = match req.audiences {
         Some(req_auds) => {
-            if !identity.admin && !identity.audiences.is_empty() {
+            if !identity.admin {
                 for a in &req_auds {
-                    if !identity.audiences.iter().any(|allowed| allowed == a) {
+                    let ok = if identity.audiences.is_empty() {
+                        a == "gate"
+                    } else {
+                        identity.audiences.iter().any(|allowed| allowed == a)
+                    };
+                    if !ok {
                         return Err(ApiError::Forbidden(format!(
                             "audience {a:?} not permitted for caller"
                         )));
@@ -481,15 +582,13 @@ async fn mint_session_token(
         None => {
             if !identity.audiences.is_empty() {
                 identity.audiences.clone()
+            } else if identity.admin {
+                oath::claims::DEFAULT_AUDIENCES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
             } else {
-                vec![
-                    "bank".into(),
-                    "cast".into(),
-                    "silo".into(),
-                    "veco".into(),
-                    "warp".into(),
-                    "gate".into(),
-                ]
+                vec!["gate".into()]
             }
         }
     };
@@ -499,6 +598,8 @@ async fn mint_session_token(
         groups: identity.groups,
         audiences,
         claims,
+        parent_jti: identity.jti,
+        expires_at: identity.exp,
     };
     let name = req.name.unwrap_or_else(|| "session-token".into());
     mint_token_response(&state, &sub, &name, scope, Some(ttl), alg).await
@@ -608,7 +709,31 @@ async fn token_exchange(
 
     let subject_id = match req.subject_token.as_deref().map(str::trim) {
         Some(tok) if !tok.is_empty() => {
-            crate::server::auth::authenticate_bearer(&state, tok).await?
+            match crate::server::auth::authenticate_bearer(&state, tok).await {
+                Ok(id) => id,
+                Err(jwt_err) => {
+                    if let Some(ref kanidm) = state.kanidm {
+                        let mut h = HeaderMap::new();
+                        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                            h.insert(axum::http::header::AUTHORIZATION, hv);
+                        }
+                        if let Some(kid) = kanidm.introspect_bearer_only(&h).await {
+                            crate::server::auth::identity_from_groups_pub(
+                                &state,
+                                kid.sub,
+                                kid.groups,
+                                false,
+                                super::AuthMethod::Kanidm,
+                            )
+                            .await?
+                        } else {
+                            return Err(jwt_err);
+                        }
+                    } else {
+                        return Err(jwt_err);
+                    }
+                }
+            }
         }
         _ => {
             let _ = caller_identity.require_signed_in()?;
@@ -616,16 +741,20 @@ async fn token_exchange(
         }
     };
     let sub = subject_id.require_signed_in()?.to_owned();
-    if !subject_id.admin
-        && !subject_id.audiences.is_empty()
-        && !subject_id.audiences.iter().any(|a| a == &audience)
-    {
-        return Err(ApiError::Forbidden(format!(
-            "audience {audience:?} not permitted for subject token"
-        )));
+    if !subject_id.admin {
+        let ok = if subject_id.audiences.is_empty() {
+            audience == "gate"
+        } else {
+            subject_id.audiences.iter().any(|a| a == &audience)
+        };
+        if !ok {
+            return Err(ApiError::Forbidden(format!(
+                "audience {audience:?} not permitted for subject token"
+            )));
+        }
     }
 
-    let claims = match req.claims {
+    let mut claims = match req.claims {
         Some(requested) => {
             if !subject_id.claims.is_subset_of(subject_id.admin, &requested) {
                 return Err(ApiError::Forbidden(
@@ -636,6 +765,13 @@ async fn token_exchange(
         }
         None => subject_id.claims.clone(),
     };
+    if let Some(ref sc) = req.scope
+        && sc
+            .split_whitespace()
+            .any(|tok| matches!(tok, "read" | "readonly" | "read-only"))
+    {
+        narrow_claims_readonly(&mut claims);
+    }
 
     let now = oath::token::unix_now();
     let max_remaining = match subject_id.exp {
@@ -664,6 +800,8 @@ async fn token_exchange(
         groups: subject_id.groups,
         audiences: vec![audience],
         claims,
+        parent_jti: subject_id.jti,
+        expires_at: subject_id.exp,
     };
     let Json(mut val) = mint_token_response(
         &state,
@@ -750,4 +888,68 @@ async fn mint_token_response(
         "audiences": audiences,
         "expires_at": claims.exp,
     })))
+}
+
+fn narrow_claims_readonly(claims: &mut ServworksClaims) {
+    claims.admin = false;
+    if let Some(ref mut g) = claims.gate {
+        g.admin = false;
+        g.users_write = false;
+        g.groups_write = false;
+        g.policies_write = false;
+        g.tokens_write = false;
+        g.tokens_revoke = false;
+    }
+    if let Some(ref mut b) = claims.bank {
+        for p in b.caches.values_mut() {
+            p.write = false;
+            p.admin = false;
+        }
+    }
+    if let Some(ref mut c) = claims.cast {
+        c.exec = false;
+        for p in c.repos.values_mut() {
+            p.trigger = false;
+            p.control = false;
+            p.register = false;
+            p.exec = false;
+            p.admin = false;
+        }
+    }
+    if let Some(ref mut s) = claims.silo {
+        s.create_bucket = false;
+        for p in s.buckets.values_mut() {
+            p.write = false;
+            p.delete = false;
+            p.admin = false;
+        }
+        for p in s.prefixes.values_mut() {
+            p.write = false;
+            p.delete = false;
+        }
+    }
+    if let Some(ref mut v) = claims.veco {
+        v.scopes.retain(|s| s == "read" || s.ends_with(":read"));
+        for p in v.repos.values_mut() {
+            p.write = false;
+            p.admin = false;
+        }
+    }
+    if let Some(ref mut w) = claims.warp {
+        for p in w.orgs.values_mut() {
+            p.write = false;
+            p.admin = false;
+        }
+        for p in w.networks.values_mut() {
+            p.write = false;
+            p.admin = false;
+        }
+    }
+    if let Some(ref mut d) = claims.desk {
+        d.create_project = false;
+        for p in d.projects.values_mut() {
+            p.write = false;
+            p.admin = false;
+        }
+    }
 }

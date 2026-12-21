@@ -90,19 +90,18 @@ async function revokeAll() {
 }
 async function mintToken() {
   try {
-    const me = await api('GET', '/api/v1/auth/whoami');
     const auds = document.getElementById('mint-aud').value.split(',').map(s => s.trim()).filter(Boolean);
     const ttl = parseInt(document.getElementById('mint-ttl').value, 10) || 3600;
     const name = document.getElementById('mint-name').value.trim() || 'portal-token';
-    const res = await api('POST', '/api/v1/tokens', { sub: me.sub, name, audiences: auds, ttl_seconds: ttl });
+    const res = await api('POST', '/api/v1/auth/token', { name, audiences: auds, ttl_seconds: ttl });
     document.getElementById('mint-out').textContent = JSON.stringify(res, null, 2);
   } catch (e) { document.getElementById('mint-out').textContent = String(e); }
 }
 async function addSshKey() {
   try {
-    const label = document.getElementById('ssh-label').value.trim() || 'portal-key';
+    const name = document.getElementById('ssh-label').value.trim() || 'portal-key';
     const public_key = document.getElementById('ssh-pub').value.trim();
-    await api('POST', '/api/v1/auth/ssh-keys', { label, public_key });
+    await api('POST', '/api/v1/auth/ssh-keys', { name, public_key });
     await loadAll();
   } catch (e) { alert(String(e)); }
 }

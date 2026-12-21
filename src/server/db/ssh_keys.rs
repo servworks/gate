@@ -17,6 +17,10 @@ pub struct StoredScope {
     pub audiences: Vec<String>,
     #[serde(default)]
     pub claims: ServworksClaims,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_jti: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

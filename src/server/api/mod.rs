@@ -1,6 +1,7 @@
 pub mod health;
 pub mod policies;
 pub mod portal;
+pub mod schema;
 pub mod tokens;
 
 use axum::{
@@ -84,6 +85,7 @@ pub fn control_router(state: AppState) -> Router<AppState> {
         )
         .merge(tokens::routes())
         .merge(policies::routes())
+        .merge(schema::routes())
         .layer(middleware::from_fn(security_headers));
 
     Router::new()
