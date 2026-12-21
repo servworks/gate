@@ -73,8 +73,6 @@ enum Commands {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
 }
 
 #[derive(Debug, Subcommand)]
@@ -111,8 +109,7 @@ fn init_tracing(is_server: bool, json_logs: bool) {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Commands::GenCompletions { shell }
-    | Commands::System {
+    if let Commands::System {
         command: SystemCommand::Completions { shell },
     } = cli.command
     {
@@ -182,7 +179,6 @@ async fn run(cli: Cli) -> Result<()> {
             let api = g.api_client(GATE_APP, "gate").await?;
             login::run_whoami(&api, g).await
         }
-        Commands::GenCompletions { .. } => unreachable!(),
     }
 }
 

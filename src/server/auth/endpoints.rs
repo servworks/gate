@@ -673,7 +673,6 @@ struct TokenExchangeRequest {
     subject_token_type: Option<String>,
     audience: String,
     #[serde(default)]
-    #[allow(dead_code)]
     scope: Option<String>,
     #[serde(default)]
     ttl_seconds: Option<u64>,

@@ -25,7 +25,7 @@ use url::Url;
 use crate::{
     credentials::{
         CredentialHelperConfig, CredentialStore, get_cached_exchanged_token,
-        legacy_config_sessions_path, put_cached_exchanged_token, state_dir,
+        put_cached_exchanged_token,
     },
     token::unix_now,
 };
@@ -259,13 +259,10 @@ impl ServerProfile {
         {
             return Ok(Some(tok));
         }
-        if let Some(ref issuer) = self.issuer {
-            if let Ok(Some(rec)) = store.get_issuer_session(issuer) {
-                return Ok(Some(rec.token));
-            }
-            if let Ok(Some(sess)) = OathSessionStore::load_default().map(|s| s.get_valid(issuer)) {
-                return Ok(Some(sess.token));
-            }
+        if let Some(ref issuer) = self.issuer
+            && let Ok(Some(rec)) = store.get_issuer_session(issuer)
+        {
+            return Ok(Some(rec.token));
         }
         Ok(None)
     }
@@ -300,164 +297,41 @@ impl ServerProfile {
             .issuer
             .clone()
             .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer));
-        if let Some(ref iss) = issuer {
-            let gate_tok = store
+        if let Some(ref iss) = issuer
+            && let Some(subject_token) = store
                 .get_issuer_session(iss)
                 .ok()
                 .flatten()
                 .map(|r| r.token)
-                .or_else(|| {
-                    OathSessionStore::load_default()
-                        .ok()
-                        .and_then(|s| s.get_valid(iss))
-                        .map(|s| s.token)
-                });
-            if let Some(subject_token) = gate_tok {
-                if audience == "gate"
-                    || iss.trim_end_matches('/') == self.url.as_str().trim_end_matches('/')
-                {
-                    return Ok(Some(subject_token));
-                }
-                if let Ok(Some(cached)) = get_cached_exchanged_token(iss, audience, &subject_token)
-                {
-                    return Ok(Some(cached));
-                }
-                let exchange_url =
-                    format!("{}/api/v1/auth/token-exchange", iss.trim_end_matches('/'));
-                let parsed_exchange = Url::parse(&exchange_url)
-                    .with_context(|| format!("invalid issuer exchange URL {exchange_url:?}"))?;
-                validate_server_url(&parsed_exchange, self.insecure_http)?;
-                let exchanger = TokenExchanger::new(
-                    exchange_url,
-                    subject_token.clone(),
-                    audience.to_owned(),
-                    Some(900),
-                )?;
-                let exchanged = exchanger.get_token().await.with_context(|| {
-                    format!("exchanging Gate SSO token for audience {audience:?}")
-                })?;
-                if let (Some(exp), _) = decode_jwt_exp_sub(&exchanged) {
-                    let _ =
-                        put_cached_exchanged_token(iss, audience, &subject_token, &exchanged, exp);
-                }
-                return Ok(Some(exchanged));
+        {
+            if audience == "gate"
+                || iss.trim_end_matches('/') == self.url.as_str().trim_end_matches('/')
+            {
+                return Ok(Some(subject_token));
             }
+            if let Ok(Some(cached)) = get_cached_exchanged_token(iss, audience, &subject_token) {
+                return Ok(Some(cached));
+            }
+            let exchange_url = format!("{}/api/v1/auth/token-exchange", iss.trim_end_matches('/'));
+            let parsed_exchange = Url::parse(&exchange_url)
+                .with_context(|| format!("invalid issuer exchange URL {exchange_url:?}"))?;
+            validate_server_url(&parsed_exchange, self.insecure_http)?;
+            let exchanger = TokenExchanger::new(
+                exchange_url,
+                subject_token.clone(),
+                audience.to_owned(),
+                Some(900),
+            )?;
+            let exchanged = exchanger
+                .get_token()
+                .await
+                .with_context(|| format!("exchanging Gate SSO token for audience {audience:?}"))?;
+            if let (Some(exp), _) = decode_jwt_exp_sub(&exchanged) {
+                let _ = put_cached_exchanged_token(iss, audience, &subject_token, &exchanged, exp);
+            }
+            return Ok(Some(exchanged));
         }
         Ok(None)
-    }
-}
-
-/// Issuer-keyed CLI SSO session stored at `$XDG_STATE_HOME/oath/sessions.toml` (mode 0600).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedIssuerSession {
-    pub token: String,
-    pub expires_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OathSessionStore {
-    #[serde(default)]
-    pub issuers: BTreeMap<String, CachedIssuerSession>,
-}
-
-impl OathSessionStore {
-    pub fn default_path() -> Result<PathBuf> {
-        Ok(state_dir()?.join("sessions.toml"))
-    }
-
-    pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("reading oath session store {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
-    }
-
-    pub fn load_default() -> Result<Self> {
-        let p = Self::default_path()?;
-        if p.exists() {
-            return Self::load(&p);
-        }
-        if let Ok(legacy) = legacy_config_sessions_path()
-            && legacy.exists()
-        {
-            return Self::load(&legacy);
-        }
-        Ok(Self::default())
-    }
-
-    pub fn get_valid(&self, issuer: &str) -> Option<CachedIssuerSession> {
-        let key = issuer.trim_end_matches('/');
-        let entry = self
-            .issuers
-            .get(issuer)
-            .or_else(|| self.issuers.get(key))
-            .or_else(|| self.issuers.get(&format!("{key}/")))?;
-        if unix_now().saturating_add(10) < entry.expires_at {
-            Some(entry.clone())
-        } else {
-            None
-        }
-    }
-
-    pub fn save_session(
-        path: &Path,
-        issuer: &str,
-        token: String,
-        expires_at: u64,
-        subject: Option<String>,
-    ) -> Result<()> {
-        let mut store = Self::load(path).unwrap_or_default();
-        store.issuers.insert(
-            issuer.to_owned(),
-            CachedIssuerSession {
-                token,
-                expires_at,
-                subject,
-            },
-        );
-        save_secret_toml_atomic_0600(path, &store)
-    }
-
-    pub fn remove_session(path: &Path, issuer: &str) -> Result<bool> {
-        if !path.exists() {
-            return Ok(false);
-        }
-        let mut store = Self::load(path)?;
-        let key = issuer.trim_end_matches('/');
-        let removed = store.issuers.remove(issuer).is_some()
-            | store.issuers.remove(key).is_some()
-            | store.issuers.remove(&format!("{key}/")).is_some();
-        if removed {
-            save_secret_toml_atomic_0600(path, &store)?;
-        }
-        Ok(removed)
-    }
-
-    pub fn remove_default(issuer: &str) -> Result<bool> {
-        let a = Self::remove_session(&Self::default_path()?, issuer)?;
-        let b = legacy_config_sessions_path()
-            .ok()
-            .and_then(|p| Self::remove_session(&p, issuer).ok())
-            .unwrap_or(false);
-        Ok(a || b)
-    }
-
-    /// Saves a JWT into `$XDG_STATE_HOME/oath/sessions.toml`, extracting `exp`/`sub` automatically.
-    pub fn save_default_jwt(issuer_url: &str, token: &str) -> Result<()> {
-        let path = Self::default_path()?;
-        let (exp, sub) = decode_jwt_exp_sub(token);
-        let exp = exp.unwrap_or_else(|| unix_now().saturating_add(86_400));
-        Self::save_session(
-            &path,
-            issuer_url.trim_end_matches('/'),
-            token.to_owned(),
-            exp,
-            sub,
-        )
     }
 }
 
@@ -1586,7 +1460,7 @@ insecure-http = true
             fs::create_dir(&real_state).unwrap();
             let linked_state = dir.path().join("xdg_state");
             symlink(&real_state, &linked_state).unwrap();
-            let symlinked_oath_target = linked_state.join("oath").join("sessions.toml");
+            let symlinked_oath_target = linked_state.join("oath").join("tokens.toml");
             save_secret_bytes_atomic_0600(&symlinked_oath_target, b"s = 1\n").unwrap();
             assert_eq!(
                 fs::read_to_string(&symlinked_oath_target).unwrap(),

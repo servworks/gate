@@ -20,7 +20,8 @@ use gate::server::{
 };
 use oath::{
     claims::{ServworksClaims, SiloAccess, SiloBucketPermissions},
-    client::{OathSessionStore, ServerProfile, TokenExchanger},
+    client::{ServerProfile, TokenExchanger},
+    credentials::CredentialStore,
     token::{
         REVOCATION_SIGNATURE_HEADER, RevocationFeed, TokenAlg, TokenVerifier,
         generate_mldsa65_keypair_b64, verify_revocation_webhook,
@@ -241,19 +242,17 @@ async fn jwks_token_exchange_subset_enforcement_and_signed_revocation() {
     assert!(feed.revoked.iter().any(|e| e.jti == ex_claims.jti));
 
     // 5. Issuer-keyed SSO session store round-trip.
-    let sess_path = dir.path().join("sessions.toml");
-    OathSessionStore::save_session(
-        &sess_path,
-        "https://auth.servworks.dev/",
-        exchanged.clone(),
-        ex_claims.exp,
-        Some("alice".into()),
-    )
-    .unwrap();
-    let loaded_store = OathSessionStore::load(&sess_path).unwrap();
+    unsafe {
+        std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
+    }
+    let cred_store = CredentialStore::new(None);
+    cred_store
+        .set_issuer_session("https://auth.servworks.dev/", &exchanged)
+        .unwrap();
     assert_eq!(
-        loaded_store
-            .get_valid("https://auth.servworks.dev")
+        cred_store
+            .get_issuer_session("https://auth.servworks.dev")
+            .unwrap()
             .unwrap()
             .token,
         exchanged

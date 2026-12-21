@@ -849,31 +849,13 @@ impl ServworksClaims {
         if let Some(ref w) = other.warp {
             self.warp.get_or_insert_with(Default::default).merge_or(w);
         }
-        if let Some(legacy_val) = self.extra.get("desk")
-            && let Ok(legacy_desk) = serde_json::from_value::<DeskAccess>(legacy_val.clone())
-        {
-            self.extra.remove("desk");
-            self.desk
-                .get_or_insert_with(Default::default)
-                .merge_or(&legacy_desk);
-        }
         if let Some(ref d) = other.desk {
             self.desk.get_or_insert_with(Default::default).merge_or(d);
-        }
-        if let Some(other_legacy) = other.extra.get("desk")
-            && let Ok(legacy_desk) = serde_json::from_value::<DeskAccess>(other_legacy.clone())
-        {
-            self.desk
-                .get_or_insert_with(Default::default)
-                .merge_or(&legacy_desk);
         }
         if let Some(ref g) = other.gate {
             self.gate.get_or_insert_with(Default::default).merge_or(g);
         }
         for (k, v) in &other.extra {
-            if k == "desk" && serde_json::from_value::<DeskAccess>(v.clone()).is_ok() {
-                continue;
-            }
             self.extra.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -883,15 +865,7 @@ impl ServworksClaims {
     }
 
     pub fn desk_access(&self) -> DeskAccess {
-        let mut merged = self
-            .extra
-            .get("desk")
-            .and_then(|v| serde_json::from_value::<DeskAccess>(v.clone()).ok())
-            .unwrap_or_default();
-        if let Some(ref d) = self.desk {
-            merged.merge_or(d);
-        }
-        merged
+        self.desk.clone().unwrap_or_default()
     }
 
     pub fn is_subset_of(&self, caller_admin: bool, requested: &Self) -> bool {
@@ -1070,7 +1044,7 @@ mod tests {
     }
 
     #[test]
-    fn desk_access_subset_merge_and_legacy_extra_fallback() {
+    fn desk_access_subset_and_merge() {
         let mut holder = ServworksClaims {
             desk: Some(DeskAccess {
                 create_project: false,
@@ -1108,35 +1082,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!holder.is_subset_of(false, &child_esc));
-
-        let legacy = ServworksClaims {
-            extra: BTreeMap::from([(
-                "desk".into(),
-                serde_json::json!({
-                    "create_project": true,
-                    "projects": { "ENG": { "read": true, "write": true } }
-                }),
-            )]),
-            ..Default::default()
-        };
-        assert!(legacy.desk_access().create_project);
-        assert!(legacy.desk_access().project_perms(false, "ENG").write);
-
-        let mut merged_legacy = legacy.clone();
-        merged_legacy.merge_or(&extra);
-        assert!(
-            merged_legacy
-                .desk_access()
-                .project_perms(false, "ENG")
-                .write
-        );
-        assert!(
-            merged_legacy
-                .desk_access()
-                .project_perms(false, "DESK")
-                .read
-        );
-        assert!(!merged_legacy.extra.contains_key("desk"));
     }
 
     #[test]

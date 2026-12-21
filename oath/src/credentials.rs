@@ -141,9 +141,7 @@ struct ExchangedCacheEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MigrationReport {
     pub migrated_profiles: Vec<String>,
-    pub migrated_issuers: Vec<String>,
     pub config_rewritten: bool,
-    pub legacy_sessions_removed: bool,
 }
 
 pub fn state_dir() -> Result<PathBuf> {
@@ -715,16 +713,6 @@ pub fn clear_exchanged_tokens_for_issuer(issuer: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn legacy_config_sessions_path() -> Result<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("oath/sessions.toml"));
-    }
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".config/oath/sessions.toml"))
-}
-
 pub fn migrate_legacy_config_secrets(
     app: ClientApp,
     config_path: &Path,
@@ -757,21 +745,6 @@ pub fn migrate_legacy_config_secrets(
         if changed {
             cfg.save_for(app, config_path)?;
             report.config_rewritten = true;
-        }
-    }
-
-    if let Ok(legacy_sess) = legacy_config_sessions_path()
-        && legacy_sess.exists()
-        && let Ok(sess_store) = crate::client::OathSessionStore::load(&legacy_sess)
-    {
-        for (iss, entry) in &sess_store.issuers {
-            if !entry.token.trim().is_empty() {
-                store.set_issuer_session(iss, entry.token.trim())?;
-                report.migrated_issuers.push(iss.clone());
-            }
-        }
-        if fs::remove_file(&legacy_sess).is_ok() {
-            report.legacy_sessions_removed = true;
         }
     }
     Ok(report)

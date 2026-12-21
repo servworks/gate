@@ -12,9 +12,9 @@ use url::Url;
 
 use crate::{
     client::{
-        ApiClient, ClientApp, ClientConfig, HttpApiError, OathSessionStore, ServerProfile,
-        ServiceDirectory, decode_jwt_jti, resolve_direct_token, run_device_login, run_ssh_login,
-        run_web_login, validate_server_url,
+        ApiClient, ClientApp, ClientConfig, HttpApiError, ServerProfile, ServiceDirectory,
+        decode_jwt_jti, resolve_direct_token, run_device_login, run_ssh_login, run_web_login,
+        validate_server_url,
     },
     credentials::{CredentialStore, migrate_legacy_config_secrets},
     token::unix_now,
@@ -534,13 +534,7 @@ pub async fn run_standard_logout(
                 .get_issuer_session(iss)
                 .ok()
                 .flatten()
-                .map(|r| r.token)
-                .or_else(|| {
-                    OathSessionStore::load_default()
-                        .ok()
-                        .and_then(|s| s.get_valid(iss))
-                        .map(|s| s.token)
-                });
+                .map(|r| r.token);
             if let Some(tok) = iss_tok
                 && let Ok(iss_client) = ApiClient::from_token(iss_parsed, Some(tok.clone()))
             {
@@ -576,7 +570,6 @@ pub async fn run_standard_logout(
         && let Some(ref iss) = issuer_url
     {
         removed_sso = store.delete_issuer_session(iss)?;
-        let _ = OathSessionStore::remove_default(iss);
     }
 
     let out = json!({
@@ -774,19 +767,7 @@ pub fn run_standard_migrate_secrets(app: ClientApp, global: &GlobalArgs) -> Resu
                         report.migrated_profiles.join(", ")
                     },
                 ),
-                (
-                    "Migrated SSO issuers",
-                    if report.migrated_issuers.is_empty() {
-                        "none".into()
-                    } else {
-                        report.migrated_issuers.join(", ")
-                    },
-                ),
                 ("Config cleaned", report.config_rewritten.to_string()),
-                (
-                    "Legacy sessions removed",
-                    report.legacy_sessions_removed.to_string(),
-                ),
             ],
             fmt,
         );

@@ -66,9 +66,9 @@ in {
       touch "$out/share/gate/browser-api-v1"
     '' + pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd gate \
-        --bash <($out/bin/gate gen-completions bash) \
-        --zsh <($out/bin/gate gen-completions zsh) \
-        --fish <($out/bin/gate gen-completions fish)
+        --bash <($out/bin/gate system completions bash) \
+        --zsh <($out/bin/gate system completions zsh) \
+        --fish <($out/bin/gate system completions fish)
     '';
     meta.mainProgram = "gate";
   });
