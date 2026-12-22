@@ -612,7 +612,7 @@ async fn device_authorization_approve_deny_and_token_issuance() {
         .unwrap();
     assert_eq!(approved["approved"], true);
 
-    // 5. Polling now yields an ML-DSA-65 bearer token, and replay fails.
+    // 5. Polling for client_id=cast yields a cast-only ML-DSA-65 token (rejected by Gate), and replay fails.
     let tok_resp: Value = client
         .post(format!("{base}/api/v1/auth/device/token"))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -629,22 +629,35 @@ async fn device_authorization_approve_deny_and_token_issuance() {
         .unwrap();
     assert_eq!(tok_resp["alg"], "ML-DSA-65");
     assert_eq!(tok_resp["sub"], "trim");
-    let access_token = tok_resp["access_token"].as_str().unwrap();
-    assert_eq!(access_token, tok_resp["token"].as_str().unwrap());
+    assert_eq!(tok_resp["audiences"], json!(["cast"]));
+    let cast_token = tok_resp["access_token"].as_str().unwrap();
+    assert_eq!(cast_token, tok_resp["token"].as_str().unwrap());
 
-    let who: Value = client
-        .get(format!("{base}/api/v1/auth/whoami"))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(who["sub"], "trim");
-    assert_eq!(who["admin"], true);
+    // Cast-scoped token must NOT authenticate to Gate itself or exchange for other services.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/auth/whoami"))
+            .bearer_auth(cast_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/v1/auth/token-exchange"))
+            .json(&json!({
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subject_token": cast_token,
+                "audience": "bank",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // Replay returns expired_token.
     let replay = client
@@ -659,6 +672,59 @@ async fn device_authorization_approve_deny_and_token_issuance() {
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
     let replay_json: Value = replay.json().await.unwrap();
     assert_eq!(replay_json["error"], "expired_token");
+
+    // 5b. Polling for client_id=gate yields a Gate SSO token accepted by Gate /whoami.
+    let gate_start: Value = client
+        .post(format!("{base}/api/v1/auth/device"))
+        .json(&json!({ "client_id": "gate" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gate_dev = gate_start["device_code"].as_str().unwrap();
+    let gate_user = gate_start["user_code"].as_str().unwrap();
+    client
+        .post(format!("{base}/api/v1/auth/device/approve"))
+        .header("X-Forwarded-Preferred-Username", "trim")
+        .header("X-Forwarded-Groups", "gate_admins")
+        .header("X-Proxy-Secret", "proxy-secret-1")
+        .json(&json!({ "user_code": gate_user }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let gate_tok_resp: Value = client
+        .post(format!("{base}/api/v1/auth/device/token"))
+        .json(&json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": gate_dev,
+            "client_id": "gate",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gate_tok_resp["audiences"], json!(["gate"]));
+    let who: Value = client
+        .get(format!("{base}/api/v1/auth/whoami"))
+        .bearer_auth(gate_tok_resp["access_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["sub"], "trim");
+    assert_eq!(who["admin"], true);
 
     // 6. Deny path returns access_denied.
     let start2: Value = client

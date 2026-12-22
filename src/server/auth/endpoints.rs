@@ -307,7 +307,7 @@ async fn device_token(
             Json(json!({"error": "expired_token"})),
         )
             .into_response()),
-        oath::flows::DevicePollResult::Approved { sub, scope } => {
+        oath::flows::DevicePollResult::Approved { sub, mut scope } => {
             if let Some(ref pjti) = scope.parent_jti
                 && tokens::is_revoked_chain(&state.db, pjti)
                     .await
@@ -318,6 +318,20 @@ async fn device_token(
                     Json(json!({"error": "access_denied"})),
                 )
                     .into_response());
+            }
+            if client_id != "gate" {
+                if !scope.admin
+                    && (scope.audiences.is_empty()
+                        || !scope.audiences.iter().any(|a| a == client_id))
+                {
+                    return Ok((
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "access_denied"})),
+                    )
+                        .into_response());
+                }
+                scope.audiences = vec![client_id.to_owned()];
+                narrow_claims_for_service(&mut scope.claims, client_id);
             }
             let name = format!("cli-device:{client_id}");
             let Json(mut resp) =
@@ -1181,6 +1195,30 @@ async fn mint_token_response(
         "audiences": audiences,
         "expires_at": claims.exp,
     })))
+}
+
+fn narrow_claims_for_service(claims: &mut ServworksClaims, service: &str) {
+    if service != "bank" {
+        claims.bank = None;
+    }
+    if service != "cast" {
+        claims.cast = None;
+    }
+    if service != "silo" {
+        claims.silo = None;
+    }
+    if service != "veco" {
+        claims.veco = None;
+    }
+    if service != "warp" {
+        claims.warp = None;
+    }
+    if service != "desk" {
+        claims.desk = None;
+    }
+    if service != "gate" {
+        claims.gate = None;
+    }
 }
 
 fn narrow_claims_readonly(claims: &mut ServworksClaims) {
