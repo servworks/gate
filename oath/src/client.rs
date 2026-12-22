@@ -1248,13 +1248,19 @@ pub async fn run_device_login(
         .ok_or_else(|| anyhow!("device authorization response missing device_code"))?
         .to_owned();
     let user_code = start["user_code"].as_str().unwrap_or("");
-    let verify_uri = start["verification_uri_complete"]
-        .as_str()
-        .or_else(|| start["verification_uri"].as_str())
-        .unwrap_or("");
+    let verify_uri = start["verification_uri"].as_str().unwrap_or("");
+    let verify_complete = start["verification_uri_complete"].as_str().unwrap_or("");
     let interval_secs = start["interval"].as_u64().unwrap_or(5).max(1);
     let expires_in = start["expires_in"].as_u64().unwrap_or(300).clamp(30, 1800);
-    eprintln!("Open {verify_uri} and enter code: {user_code}");
+    if !verify_complete.is_empty() {
+        eprintln!("Open this URL in any browser to approve login:\n  {verify_complete}");
+        if !verify_uri.is_empty() && !user_code.is_empty() {
+            eprintln!("Or open {verify_uri} and enter code: {user_code}");
+        }
+    } else {
+        eprintln!("Open {verify_uri} and enter code: {user_code}");
+    }
+    eprintln!("Waiting for approval...");
 
     let deadline = unix_now().saturating_add(expires_in);
     let mut poll_secs = interval_secs;
@@ -1295,6 +1301,14 @@ pub async fn run_device_login(
         }
     }
     bail!("timed out waiting for device authorization")
+}
+
+/// Runs Gate's `/api/v1/auth/device` RFC 8628 device authorization flow.
+pub async fn run_gate_device_login(issuer_url: &Url, client_id: &str) -> Result<String> {
+    let base = issuer_url.as_str().trim_end_matches('/');
+    let dev_url = Url::parse(&format!("{base}/api/v1/auth/device"))?;
+    let tok_url = Url::parse(&format!("{base}/api/v1/auth/device/token"))?;
+    run_device_login(&dev_url, &tok_url, client_id, None).await
 }
 
 pub fn default_ssh_key_path() -> Result<PathBuf> {

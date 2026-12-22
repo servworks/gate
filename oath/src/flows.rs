@@ -11,11 +11,17 @@ use url::Url;
 use uuid::Uuid;
 
 pub const FLOW_TTL: Duration = Duration::from_secs(60);
+pub const DEVICE_FLOW_TTL: Duration = Duration::from_secs(600);
+pub const DEVICE_POLL_INTERVAL_SECS: u64 = 5;
+pub const DEVICE_MIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_PENDING_FLOWS: usize = 4096;
+pub const MAX_PENDING_DEVICE_FLOWS: usize = 2048;
 pub const SSH_NAMESPACE_PREFIX: &str = "servworks-login:";
 pub const MAX_SSH_KEY_RAW_LEN: usize = 8192;
 pub const MAX_SSH_SIG_RAW_LEN: usize = 16_384;
 pub const MIN_RSA_BITS: usize = 2048;
+
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ23456789";
 
 #[derive(Debug, Clone)]
 pub struct PendingWebCode<S> {
@@ -33,10 +39,43 @@ pub struct PendingSshChallenge {
     pub created_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+enum DeviceFlowState<S> {
+    Pending,
+    Approved { sub: String, scope: S },
+    Denied,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDeviceFlow<S> {
+    user_code: String,
+    client_id: String,
+    state: DeviceFlowState<S>,
+    created_at: Instant,
+    last_poll_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceFlowInfo {
+    pub user_code: String,
+    pub client_id: String,
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum DevicePollResult<S> {
+    Pending,
+    SlowDown,
+    Approved { sub: String, scope: S },
+    Denied,
+    Expired,
+}
+
 #[derive(Clone)]
 pub struct AuthFlows<S> {
     web_codes: Arc<Mutex<HashMap<String, PendingWebCode<S>>>>,
     ssh_challenges: Arc<Mutex<HashMap<String, PendingSshChallenge>>>,
+    device_flows: Arc<Mutex<HashMap<String, PendingDeviceFlow<S>>>>,
 }
 
 impl<S> Default for AuthFlows<S> {
@@ -50,6 +89,7 @@ impl<S> AuthFlows<S> {
         Self {
             web_codes: Arc::new(Mutex::new(HashMap::new())),
             ssh_challenges: Arc::new(Mutex::new(HashMap::new())),
+            device_flows: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -130,6 +170,199 @@ impl<S> AuthFlows<S> {
         map.remove(id)
             .ok_or_else(|| anyhow!("invalid or expired SSH challenge"))
     }
+
+    pub fn mint_device_flow(&self, client_id: String) -> Result<(String, String)> {
+        validate_device_client_id(&client_id)?;
+        let mut map = self
+            .device_flows
+            .lock()
+            .expect("device_flows lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created_at) <= DEVICE_FLOW_TTL);
+        if map.len() >= MAX_PENDING_DEVICE_FLOWS {
+            bail!("too many pending device authorization requests");
+        }
+        let mut raw_dev = [0u8; 32];
+        rand::fill(&mut raw_dev);
+        let device_code = URL_SAFE_NO_PAD.encode(raw_dev);
+
+        let mut user_code = String::new();
+        for _ in 0..8 {
+            let candidate = generate_user_code();
+            if !map.values().any(|f| f.user_code == candidate) {
+                user_code = candidate;
+                break;
+            }
+        }
+        if user_code.is_empty() {
+            bail!("failed to allocate unique device user code");
+        }
+
+        map.insert(
+            device_code.clone(),
+            PendingDeviceFlow {
+                user_code: user_code.clone(),
+                client_id,
+                state: DeviceFlowState::Pending,
+                created_at: now,
+                last_poll_at: None,
+            },
+        );
+        Ok((device_code, user_code))
+    }
+
+    pub fn peek_device_flow(&self, user_code: &str) -> Result<DeviceFlowInfo> {
+        let normalized = normalize_user_code(user_code)?;
+        let mut map = self
+            .device_flows
+            .lock()
+            .expect("device_flows lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created_at) <= DEVICE_FLOW_TTL);
+        let flow = map
+            .values()
+            .find(|v| {
+                matches!(v.state, DeviceFlowState::Pending)
+                    && v.user_code.len() == normalized.len()
+                    && bool::from(v.user_code.as_bytes().ct_eq(normalized.as_bytes()))
+            })
+            .ok_or_else(|| anyhow!("invalid or expired device code"))?;
+        let elapsed = now.duration_since(flow.created_at);
+        let expires_in = DEVICE_FLOW_TTL.saturating_sub(elapsed).as_secs();
+        Ok(DeviceFlowInfo {
+            user_code: flow.user_code.clone(),
+            client_id: flow.client_id.clone(),
+            expires_in,
+        })
+    }
+
+    pub fn approve_device_flow(
+        &self,
+        user_code: &str,
+        sub: String,
+        scope: S,
+    ) -> Result<DeviceFlowInfo> {
+        let normalized = normalize_user_code(user_code)?;
+        let mut map = self
+            .device_flows
+            .lock()
+            .expect("device_flows lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created_at) <= DEVICE_FLOW_TTL);
+        let flow = map
+            .values_mut()
+            .find(|v| {
+                matches!(v.state, DeviceFlowState::Pending)
+                    && v.user_code.len() == normalized.len()
+                    && bool::from(v.user_code.as_bytes().ct_eq(normalized.as_bytes()))
+            })
+            .ok_or_else(|| anyhow!("invalid or expired device code"))?;
+        let elapsed = now.duration_since(flow.created_at);
+        let info = DeviceFlowInfo {
+            user_code: flow.user_code.clone(),
+            client_id: flow.client_id.clone(),
+            expires_in: DEVICE_FLOW_TTL.saturating_sub(elapsed).as_secs(),
+        };
+        flow.state = DeviceFlowState::Approved { sub, scope };
+        Ok(info)
+    }
+
+    pub fn deny_device_flow(&self, user_code: &str) -> Result<DeviceFlowInfo> {
+        let normalized = normalize_user_code(user_code)?;
+        let mut map = self
+            .device_flows
+            .lock()
+            .expect("device_flows lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created_at) <= DEVICE_FLOW_TTL);
+        let flow = map
+            .values_mut()
+            .find(|v| {
+                matches!(v.state, DeviceFlowState::Pending)
+                    && v.user_code.len() == normalized.len()
+                    && bool::from(v.user_code.as_bytes().ct_eq(normalized.as_bytes()))
+            })
+            .ok_or_else(|| anyhow!("invalid or expired device code"))?;
+        let elapsed = now.duration_since(flow.created_at);
+        let info = DeviceFlowInfo {
+            user_code: flow.user_code.clone(),
+            client_id: flow.client_id.clone(),
+            expires_in: DEVICE_FLOW_TTL.saturating_sub(elapsed).as_secs(),
+        };
+        flow.state = DeviceFlowState::Denied;
+        Ok(info)
+    }
+
+    pub fn poll_device_flow(&self, device_code: &str, client_id: &str) -> DevicePollResult<S> {
+        let mut map = self
+            .device_flows
+            .lock()
+            .expect("device_flows lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, v| now.duration_since(v.created_at) <= DEVICE_FLOW_TTL);
+        let Some(flow) = map.get_mut(device_code) else {
+            return DevicePollResult::Expired;
+        };
+        if flow.client_id.len() != client_id.len()
+            || !bool::from(flow.client_id.as_bytes().ct_eq(client_id.as_bytes()))
+        {
+            return DevicePollResult::Expired;
+        }
+        if matches!(flow.state, DeviceFlowState::Pending) {
+            if let Some(last) = flow.last_poll_at
+                && now.duration_since(last) < DEVICE_MIN_POLL_INTERVAL
+            {
+                return DevicePollResult::SlowDown;
+            }
+            flow.last_poll_at = Some(now);
+            return DevicePollResult::Pending;
+        }
+        let finished = map.remove(device_code).expect("flow just checked");
+        match finished.state {
+            DeviceFlowState::Approved { sub, scope } => DevicePollResult::Approved { sub, scope },
+            DeviceFlowState::Denied => DevicePollResult::Denied,
+            DeviceFlowState::Pending => DevicePollResult::Pending,
+        }
+    }
+}
+
+fn generate_user_code() -> String {
+    let mut raw = [0u8; 8];
+    rand::fill(&mut raw);
+    let mut out = String::with_capacity(9);
+    for (idx, b) in raw.into_iter().enumerate() {
+        if idx == 4 {
+            out.push('-');
+        }
+        let ch = USER_CODE_ALPHABET[(b as usize) % USER_CODE_ALPHABET.len()] as char;
+        out.push(ch);
+    }
+    out
+}
+
+pub fn normalize_user_code(raw: &str) -> Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    ensure!(
+        cleaned.len() == 8
+            && cleaned
+                .bytes()
+                .all(|b| USER_CODE_ALPHABET.contains(&b)),
+        "invalid device code format"
+    );
+    Ok(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
+}
+
+pub fn validate_device_client_id(client_id: &str) -> Result<()> {
+    let ok = (1..=64).contains(&client_id.len())
+        && client_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    ensure!(ok, "client_id must be 1..=64 ASCII identifier characters");
+    Ok(())
 }
 
 pub fn validate_loopback_callback(callback: &str) -> Result<Url> {
@@ -269,5 +502,59 @@ mod tests {
     fn ssh_namespace_validation() {
         assert_eq!(ssh_login_namespace("silo").unwrap(), "servworks-login:silo");
         assert!(ssh_login_namespace("../evil").is_err());
+    }
+
+    #[test]
+    fn device_flow_lifecycle_approve_deny_and_single_use() {
+        let flows = AuthFlows::new();
+        let (dev, user) = flows.mint_device_flow("cast".into()).unwrap();
+        assert_eq!(user.len(), 9);
+        assert_eq!(normalize_user_code(&user.to_lowercase().replace('-', " ")).unwrap(), user);
+
+        let info = flows.peek_device_flow(&user).unwrap();
+        assert_eq!(info.client_id, "cast");
+        assert_eq!(info.user_code, user);
+
+        assert!(matches!(
+            flows.poll_device_flow(&dev, "cast"),
+            DevicePollResult::Pending
+        ));
+        assert!(matches!(
+            flows.poll_device_flow(&dev, "cast"),
+            DevicePollResult::SlowDown
+        ));
+        assert!(matches!(
+            flows.poll_device_flow(&dev, "wrong"),
+            DevicePollResult::Expired
+        ));
+
+        flows
+            .approve_device_flow(&user, "trim".into(), "admin-scope")
+            .unwrap();
+        assert!(flows.peek_device_flow(&user).is_err());
+        assert!(flows.approve_device_flow(&user, "evil".into(), "x").is_err());
+
+        match flows.poll_device_flow(&dev, "cast") {
+            DevicePollResult::Approved { sub, scope } => {
+                assert_eq!(sub, "trim");
+                assert_eq!(scope, "admin-scope");
+            }
+            other => panic!("expected Approved, got {other:?}"),
+        }
+        assert!(matches!(
+            flows.poll_device_flow(&dev, "cast"),
+            DevicePollResult::Expired
+        ));
+
+        let (dev2, user2) = flows.mint_device_flow("gate".into()).unwrap();
+        flows.deny_device_flow(&user2).unwrap();
+        assert!(matches!(
+            flows.poll_device_flow(&dev2, "gate"),
+            DevicePollResult::Denied
+        ));
+        assert!(matches!(
+            flows.poll_device_flow(&dev2, "gate"),
+            DevicePollResult::Expired
+        ));
     }
 }

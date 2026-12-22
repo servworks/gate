@@ -474,3 +474,225 @@ async fn ssh_key_registration_challenge_verify_and_permission_cap() {
     assert_eq!(verified["sub"], "bob");
     assert_eq!(verified["alg"], "ML-DSA-65");
 }
+
+#[tokio::test]
+async fn device_authorization_approve_deny_and_token_issuance() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (seed, _pk) = generate_mldsa65_keypair_b64();
+    let mldsa_path = dir.path().join("mldsa65.key");
+    std::fs::write(&mldsa_path, &seed).unwrap();
+    let proxy_secret_path = dir.path().join("proxy.secret");
+    std::fs::write(&proxy_secret_path, "proxy-secret-1").unwrap();
+
+    let cfg = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        origin: "https://gate.example.com".into(),
+        domain: "gate.example.com".into(),
+        allowed_hosts: vec![],
+        tls: None,
+        database: DatabaseConfig {
+            url: format!("sqlite://{}", dir.path().join("gate.db").display()),
+        },
+        kanidm: KanidmConfig::default(),
+        auth: AuthConfig {
+            token: Some(TokenAuthConfig {
+                mldsa65_secret_file: Some(mldsa_path),
+                issuer: Some("https://gate.example.com/".into()),
+                audience: Some("gate".into()),
+                max_ttl: Duration::from_secs(86400),
+                ..TokenAuthConfig::default()
+            }),
+            proxy: Some(ProxyAuthConfig {
+                header: "X-Forwarded-Preferred-Username".into(),
+                groups_header: "X-Forwarded-Groups".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                trusted_unix_socket: false,
+                proxy_secret_file: Some(proxy_secret_path),
+                admin_group: "gate_admins".into(),
+            }),
+        },
+        forward_auth: ForwardAuthConfig::default(),
+        revocation: RevocationConfig::default(),
+        backup: Default::default(),
+        policies: BTreeMap::new(),
+    };
+    let state = AppState::initialize(cfg).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Start device flow via RFC 8628 form-urlencoded POST.
+    let start: Value = client
+        .post(format!("{base}/api/v1/auth/device"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("client_id=cast&scope=openid")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_code = start["device_code"].as_str().unwrap().to_owned();
+    let user_code = start["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(start["verification_uri"], "https://gate.example.com/auth/cli");
+    assert_eq!(
+        start["verification_uri_complete"],
+        format!("https://gate.example.com/auth/cli?user_code={user_code}")
+    );
+
+    // 2. Poll while pending -> 400 authorization_pending.
+    let pending = client
+        .post(format!("{base}/api/v1/auth/device/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={device_code}&client_id=cast"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), StatusCode::BAD_REQUEST);
+    let pending_json: Value = pending.json().await.unwrap();
+    assert_eq!(pending_json["error"], "authorization_pending");
+
+    // 3. Unauthenticated info/approve fail with 401.
+    assert_eq!(
+        client
+            .get(format!("{base}/api/v1/auth/device/info?user_code={user_code}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Signed-in user inspects info and approves the device code.
+    let info: Value = client
+        .get(format!("{base}/api/v1/auth/device/info?user_code={user_code}"))
+        .header("X-Forwarded-Preferred-Username", "trim")
+        .header("X-Forwarded-Groups", "gate_admins")
+        .header("X-Proxy-Secret", "proxy-secret-1")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["client_id"], "cast");
+    assert_eq!(info["user_code"], user_code);
+
+    let approved: Value = client
+        .post(format!("{base}/api/v1/auth/device/approve"))
+        .header("X-Forwarded-Preferred-Username", "trim")
+        .header("X-Forwarded-Groups", "gate_admins")
+        .header("X-Proxy-Secret", "proxy-secret-1")
+        .json(&json!({ "user_code": user_code.to_lowercase() }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["approved"], true);
+
+    // 5. Polling now yields an ML-DSA-65 bearer token, and replay fails.
+    let tok_resp: Value = client
+        .post(format!("{base}/api/v1/auth/device/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={device_code}&client_id=cast"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tok_resp["alg"], "ML-DSA-65");
+    assert_eq!(tok_resp["sub"], "trim");
+    let access_token = tok_resp["access_token"].as_str().unwrap();
+    assert_eq!(access_token, tok_resp["token"].as_str().unwrap());
+
+    let who: Value = client
+        .get(format!("{base}/api/v1/auth/whoami"))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who["sub"], "trim");
+    assert_eq!(who["admin"], true);
+
+    // Replay returns expired_token.
+    let replay = client
+        .post(format!("{base}/api/v1/auth/device/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={device_code}&client_id=cast"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    let replay_json: Value = replay.json().await.unwrap();
+    assert_eq!(replay_json["error"], "expired_token");
+
+    // 6. Deny path returns access_denied.
+    let start2: Value = client
+        .post(format!("{base}/api/v1/auth/device"))
+        .json(&json!({ "client_id": "gate" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dev2 = start2["device_code"].as_str().unwrap();
+    let user2 = start2["user_code"].as_str().unwrap();
+    client
+        .post(format!("{base}/api/v1/auth/device/deny"))
+        .header("X-Forwarded-Preferred-Username", "trim")
+        .header("X-Proxy-Secret", "proxy-secret-1")
+        .json(&json!({ "user_code": user2 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let denied = client
+        .post(format!("{base}/api/v1/auth/device/token"))
+        .json(&json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": dev2,
+            "client_id": "gate",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let denied_json: Value = denied.json().await.unwrap();
+    assert_eq!(denied_json["error"], "access_denied");
+}

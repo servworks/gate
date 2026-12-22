@@ -2,6 +2,7 @@ use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
@@ -30,6 +31,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/services", get(auth_services))
         .route("/api/v1/auth/cli-login", get(cli_login).post(cli_login))
         .route("/api/v1/auth/cli-exchange", post(cli_exchange))
+        .route("/api/v1/auth/device", post(device_start))
+        .route("/api/v1/auth/device/token", post(device_token))
+        .route("/api/v1/auth/device/info", get(device_info))
+        .route("/api/v1/auth/device/approve", post(device_approve))
+        .route("/api/v1/auth/device/deny", post(device_deny))
         .route(
             "/api/v1/auth/ssh-keys",
             post(add_ssh_key).get(list_ssh_keys),
@@ -180,6 +186,234 @@ async fn cli_exchange(
         ));
     }
     mint_token_response(&state, &pending.sub, "cli-web", pending.scope, None, None).await
+}
+
+#[derive(Deserialize, Default)]
+struct DeviceStartRequest {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn parse_form_or_json<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<T, ApiError> {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ct.starts_with("application/json") || body.starts_with(b"{") {
+        serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))
+    } else {
+        let mut map = serde_json::Map::new();
+        for (k, v) in url::form_urlencoded::parse(body) {
+            map.insert(k.into_owned(), Value::String(v.into_owned()));
+        }
+        serde_json::from_value(Value::Object(map)).map_err(|e| ApiError::BadRequest(e.to_string()))
+    }
+}
+
+async fn device_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let req: DeviceStartRequest = if body.is_empty() {
+        DeviceStartRequest::default()
+    } else {
+        parse_form_or_json(&headers, &body)?
+    };
+    let _ = req.scope;
+    let client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gate")
+        .to_owned();
+    oath::flows::validate_device_client_id(&client_id)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let (device_code, user_code) = state
+        .auth_flows
+        .mint_device_flow(client_id)
+        .map_err(|e| ApiError::TooManyRequests(e.to_string()))?;
+    let origin = state.config.origin.trim_end_matches('/');
+    let verification_uri = format!("{origin}/auth/cli");
+    let verification_uri_complete = format!("{verification_uri}?user_code={user_code}");
+    Ok(Json(json!({
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": verification_uri,
+        "verification_uri_complete": verification_uri_complete,
+        "expires_in": oath::flows::DEVICE_FLOW_TTL.as_secs(),
+        "interval": oath::flows::DEVICE_POLL_INTERVAL_SECS,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeviceTokenRequest {
+    #[serde(default)]
+    grant_type: Option<String>,
+    device_code: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn device_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let req: DeviceTokenRequest = parse_form_or_json(&headers, &body)?;
+    if let Some(ref gt) = req.grant_type
+        && gt != "urn:ietf:params:oauth:grant-type:device_code"
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "unsupported_grant_type"})),
+        )
+            .into_response());
+    }
+    let client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gate");
+    match state
+        .auth_flows
+        .poll_device_flow(req.device_code.trim(), client_id)
+    {
+        oath::flows::DevicePollResult::Pending => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "authorization_pending"})),
+        )
+            .into_response()),
+        oath::flows::DevicePollResult::SlowDown => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "slow_down"})),
+        )
+            .into_response()),
+        oath::flows::DevicePollResult::Denied => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "access_denied"})),
+        )
+            .into_response()),
+        oath::flows::DevicePollResult::Expired => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "expired_token"})),
+        )
+            .into_response()),
+        oath::flows::DevicePollResult::Approved { sub, scope } => {
+            if let Some(ref pjti) = scope.parent_jti
+                && tokens::is_revoked_chain(&state.db, pjti)
+                    .await
+                    .map_err(ApiError::Internal)?
+            {
+                return Ok((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "access_denied"})),
+                )
+                    .into_response());
+            }
+            let name = format!("cli-device:{client_id}");
+            let Json(mut resp) =
+                mint_token_response(&state, &sub, &name, scope, None, None).await?;
+            if let Some(obj) = resp.as_object_mut()
+                && let Some(tok) = obj.get("token").cloned()
+            {
+                obj.insert("access_token".into(), tok);
+                obj.insert("token_type".into(), Value::String("Bearer".into()));
+            }
+            Ok(Json(resp).into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceCodeQuery {
+    user_code: String,
+}
+
+async fn device_info(
+    State(state): State<AppState>,
+    identity: Identity,
+    Query(q): Query<DeviceCodeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _sub = identity.require_signed_in()?;
+    let info = state
+        .auth_flows
+        .peek_device_flow(&q.user_code)
+        .map_err(|e| ApiError::NotFound(e.to_string()))?;
+    Ok(Json(json!({
+        "user_code": info.user_code,
+        "client_id": info.client_id,
+        "expires_in": info.expires_in,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceDecisionRequest {
+    user_code: String,
+}
+
+fn require_browser_csrf(identity: &Identity, headers: &HeaderMap) -> Result<(), ApiError> {
+    let browser = identity.auth_method == super::AuthMethod::Kanidm
+        && !headers.contains_key("authorization");
+    if browser && headers.get("x-gate-browser").and_then(|v| v.to_str().ok()) != Some("1") {
+        return Err(ApiError::Forbidden("Browser approval required".into()));
+    }
+    Ok(())
+}
+
+async fn device_approve(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Json(req): Json<DeviceDecisionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = identity.require_signed_in()?.to_owned();
+    require_browser_csrf(&identity, &headers)?;
+    let scope = StoredScope {
+        admin: identity.admin,
+        groups: identity.groups,
+        audiences: identity.audiences,
+        claims: identity.claims,
+        parent_jti: identity.jti,
+        expires_at: identity.exp,
+    };
+    let info = state
+        .auth_flows
+        .approve_device_flow(&req.user_code, sub, scope)
+        .map_err(|e| ApiError::NotFound(e.to_string()))?;
+    Ok(Json(json!({
+        "approved": true,
+        "user_code": info.user_code,
+        "client_id": info.client_id,
+    })))
+}
+
+async fn device_deny(
+    State(state): State<AppState>,
+    identity: Identity,
+    headers: HeaderMap,
+    Json(req): Json<DeviceDecisionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _sub = identity.require_signed_in()?;
+    require_browser_csrf(&identity, &headers)?;
+    let info = state
+        .auth_flows
+        .deny_device_flow(&req.user_code)
+        .map_err(|e| ApiError::NotFound(e.to_string()))?;
+    Ok(Json(json!({
+        "denied": true,
+        "user_code": info.user_code,
+        "client_id": info.client_id,
+    })))
 }
 
 #[derive(Deserialize)]
