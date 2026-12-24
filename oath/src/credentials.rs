@@ -329,7 +329,7 @@ impl CredentialStore {
         }
     }
 
-    pub fn get_issuer_session(&self, issuer: &str) -> Result<Option<StoredTokenRecord>> {
+    pub fn peek_issuer_session(&self, issuer: &str) -> Result<Option<StoredTokenRecord>> {
         let norm = issuer.trim_end_matches('/');
         let key = issuer_secret_key(norm);
         let rec = match &self.helper {
@@ -350,7 +350,11 @@ impl CredentialStore {
                 }
             }),
         };
-        if let Some(r) = rec {
+        Ok(rec)
+    }
+
+    pub fn get_issuer_session(&self, issuer: &str) -> Result<Option<StoredTokenRecord>> {
+        if let Some(r) = self.peek_issuer_session(issuer)? {
             if r.expires_at
                 .is_none_or(|e| unix_now().saturating_add(10) < e)
             {

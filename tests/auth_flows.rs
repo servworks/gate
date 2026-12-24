@@ -548,7 +548,10 @@ async fn device_authorization_approve_deny_and_token_issuance() {
         .unwrap();
     let device_code = start["device_code"].as_str().unwrap().to_owned();
     let user_code = start["user_code"].as_str().unwrap().to_owned();
-    assert_eq!(start["verification_uri"], "https://gate.example.com/auth/cli");
+    assert_eq!(
+        start["verification_uri"],
+        "https://gate.example.com/auth/cli"
+    );
     assert_eq!(
         start["verification_uri_complete"],
         format!("https://gate.example.com/auth/cli?user_code={user_code}")
@@ -571,7 +574,9 @@ async fn device_authorization_approve_deny_and_token_issuance() {
     // 3. Unauthenticated info/approve fail with 401.
     assert_eq!(
         client
-            .get(format!("{base}/api/v1/auth/device/info?user_code={user_code}"))
+            .get(format!(
+                "{base}/api/v1/auth/device/info?user_code={user_code}"
+            ))
             .send()
             .await
             .unwrap()
@@ -581,7 +586,9 @@ async fn device_authorization_approve_deny_and_token_issuance() {
 
     // 4. Signed-in user inspects info and approves the device code.
     let info: Value = client
-        .get(format!("{base}/api/v1/auth/device/info?user_code={user_code}"))
+        .get(format!(
+            "{base}/api/v1/auth/device/info?user_code={user_code}"
+        ))
         .header("X-Forwarded-Preferred-Username", "trim")
         .header("X-Forwarded-Groups", "gate_admins")
         .header("X-Proxy-Secret", "proxy-secret-1")

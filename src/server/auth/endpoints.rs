@@ -194,6 +194,45 @@ struct DeviceStartRequest {
     client_id: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    ttl_seconds: Option<u64>,
+}
+
+fn deserialize_opt_u64<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<Value> = serde::Deserialize::deserialize(de)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom("ttl_seconds must be a positive integer"))
+            .map(Some),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| serde::de::Error::custom("invalid ttl_seconds"))
+        }
+        Some(_) => Err(serde::de::Error::custom("invalid ttl_seconds")),
+    }
+}
+
+fn device_ttl_bounds(state: &AppState) -> (u64, u64) {
+    let max_ttl = state
+        .config
+        .auth
+        .token
+        .as_ref()
+        .map_or(30 * 86_400, |t| t.max_ttl.as_secs())
+        .max(60);
+    let default_cli_ttl = (30 * 86_400).min(max_ttl);
+    (default_cli_ttl, max_ttl)
 }
 
 fn parse_form_or_json<T: serde::de::DeserializeOwned>(
@@ -236,9 +275,15 @@ async fn device_start(
         .to_owned();
     oath::flows::validate_device_client_id(&client_id)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let (default_cli_ttl, max_ttl) = device_ttl_bounds(&state);
+    let requested_ttl = match req.ttl_seconds {
+        Some(0) => return Err(ApiError::BadRequest("ttl_seconds must be > 0".into())),
+        Some(s) => s.min(max_ttl),
+        None => default_cli_ttl,
+    };
     let (device_code, user_code) = state
         .auth_flows
-        .mint_device_flow(client_id)
+        .mint_device_flow_with_ttl(client_id, Some(requested_ttl))
         .map_err(|e| ApiError::TooManyRequests(e.to_string()))?;
     let origin = state.config.origin.trim_end_matches('/');
     let verification_uri = format!("{origin}/auth/cli");
@@ -292,11 +337,9 @@ async fn device_token(
             Json(json!({"error": "authorization_pending"})),
         )
             .into_response()),
-        oath::flows::DevicePollResult::SlowDown => Ok((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "slow_down"})),
-        )
-            .into_response()),
+        oath::flows::DevicePollResult::SlowDown => {
+            Ok((StatusCode::BAD_REQUEST, Json(json!({"error": "slow_down"}))).into_response())
+        }
         oath::flows::DevicePollResult::Denied => Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "access_denied"})),
@@ -307,7 +350,11 @@ async fn device_token(
             Json(json!({"error": "expired_token"})),
         )
             .into_response()),
-        oath::flows::DevicePollResult::Approved { sub, mut scope } => {
+        oath::flows::DevicePollResult::Approved {
+            sub,
+            mut scope,
+            ttl_seconds,
+        } => {
             if let Some(ref pjti) = scope.parent_jti
                 && tokens::is_revoked_chain(&state.db, pjti)
                     .await
@@ -333,9 +380,18 @@ async fn device_token(
                 scope.audiences = vec![client_id.to_owned()];
                 narrow_claims_for_service(&mut scope.claims, client_id);
             }
+            let (default_cli_ttl, max_ttl) = device_ttl_bounds(&state);
+            let effective_ttl = ttl_seconds.unwrap_or(default_cli_ttl).clamp(60, max_ttl);
             let name = format!("cli-device:{client_id}");
-            let Json(mut resp) =
-                mint_token_response(&state, &sub, &name, scope, None, None).await?;
+            let Json(mut resp) = mint_token_response(
+                &state,
+                &sub,
+                &name,
+                scope,
+                Some(Duration::from_secs(effective_ttl)),
+                None,
+            )
+            .await?;
             if let Some(obj) = resp.as_object_mut()
                 && let Some(tok) = obj.get("token").cloned()
             {
@@ -362,10 +418,14 @@ async fn device_info(
         .auth_flows
         .peek_device_flow(&q.user_code)
         .map_err(|e| ApiError::NotFound(e.to_string()))?;
+    let (default_cli_ttl, max_ttl) = device_ttl_bounds(&state);
+    let effective_ttl = info.ttl_seconds.unwrap_or(default_cli_ttl).min(max_ttl);
     Ok(Json(json!({
         "user_code": info.user_code,
         "client_id": info.client_id,
         "expires_in": info.expires_in,
+        "ttl_seconds": effective_ttl,
+        "max_ttl_seconds": max_ttl,
     })))
 }
 
@@ -373,11 +433,13 @@ async fn device_info(
 #[serde(deny_unknown_fields)]
 struct DeviceDecisionRequest {
     user_code: String,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
 }
 
 fn require_browser_csrf(identity: &Identity, headers: &HeaderMap) -> Result<(), ApiError> {
-    let browser = identity.auth_method == super::AuthMethod::Kanidm
-        && !headers.contains_key("authorization");
+    let browser =
+        identity.auth_method == super::AuthMethod::Kanidm && !headers.contains_key("authorization");
     if browser && headers.get("x-gate-browser").and_then(|v| v.to_str().ok()) != Some("1") {
         return Err(ApiError::Forbidden("Browser approval required".into()));
     }
@@ -400,14 +462,21 @@ async fn device_approve(
         parent_jti: identity.jti,
         expires_at: identity.exp,
     };
+    let (_, max_ttl) = device_ttl_bounds(&state);
+    let ttl_override = match req.ttl_seconds {
+        Some(0) => return Err(ApiError::BadRequest("ttl_seconds must be > 0".into())),
+        Some(s) => Some(s.min(max_ttl)),
+        None => None,
+    };
     let info = state
         .auth_flows
-        .approve_device_flow(&req.user_code, sub, scope)
+        .approve_device_flow_with_ttl(&req.user_code, sub, scope, ttl_override)
         .map_err(|e| ApiError::NotFound(e.to_string()))?;
     Ok(Json(json!({
         "approved": true,
         "user_code": info.user_code,
         "client_id": info.client_id,
+        "ttl_seconds": info.ttl_seconds,
     })))
 }
 

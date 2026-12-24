@@ -1226,11 +1226,25 @@ pub async fn run_device_login(
     client_id: &str,
     scope: Option<&str>,
 ) -> Result<String> {
+    run_device_login_with_ttl(device_authorization_url, token_url, client_id, scope, None).await
+}
+
+/// Optional RFC 8628 device-authorization login flow with explicit requested token TTL.
+pub async fn run_device_login_with_ttl(
+    device_authorization_url: &Url,
+    token_url: &Url,
+    client_id: &str,
+    scope: Option<&str>,
+    ttl_seconds: Option<u64>,
+) -> Result<String> {
     let client = build_http_client(Duration::from_secs(30))?;
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", client_id);
     if let Some(s) = scope {
         ser.append_pair("scope", s);
+    }
+    if let Some(ttl) = ttl_seconds {
+        ser.append_pair("ttl_seconds", &ttl.to_string());
     }
     let start_body = ser.finish();
     let start_resp = client
@@ -1305,10 +1319,19 @@ pub async fn run_device_login(
 
 /// Runs Gate's `/api/v1/auth/device` RFC 8628 device authorization flow.
 pub async fn run_gate_device_login(issuer_url: &Url, client_id: &str) -> Result<String> {
+    run_gate_device_login_with_ttl(issuer_url, client_id, None).await
+}
+
+/// Runs Gate's `/api/v1/auth/device` RFC 8628 device authorization flow with requested TTL.
+pub async fn run_gate_device_login_with_ttl(
+    issuer_url: &Url,
+    client_id: &str,
+    ttl_seconds: Option<u64>,
+) -> Result<String> {
     let base = issuer_url.as_str().trim_end_matches('/');
     let dev_url = Url::parse(&format!("{base}/api/v1/auth/device"))?;
     let tok_url = Url::parse(&format!("{base}/api/v1/auth/device/token"))?;
-    run_device_login(&dev_url, &tok_url, client_id, None).await
+    run_device_login_with_ttl(&dev_url, &tok_url, client_id, None, ttl_seconds).await
 }
 
 pub fn default_ssh_key_path() -> Result<PathBuf> {

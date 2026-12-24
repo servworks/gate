@@ -50,6 +50,7 @@ enum DeviceFlowState<S> {
 struct PendingDeviceFlow<S> {
     user_code: String,
     client_id: String,
+    ttl_seconds: Option<u64>,
     state: DeviceFlowState<S>,
     created_at: Instant,
     last_poll_at: Option<Instant>,
@@ -60,13 +61,18 @@ pub struct DeviceFlowInfo {
     pub user_code: String,
     pub client_id: String,
     pub expires_in: u64,
+    pub ttl_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub enum DevicePollResult<S> {
     Pending,
     SlowDown,
-    Approved { sub: String, scope: S },
+    Approved {
+        sub: String,
+        scope: S,
+        ttl_seconds: Option<u64>,
+    },
     Denied,
     Expired,
 }
@@ -172,6 +178,14 @@ impl<S> AuthFlows<S> {
     }
 
     pub fn mint_device_flow(&self, client_id: String) -> Result<(String, String)> {
+        self.mint_device_flow_with_ttl(client_id, None)
+    }
+
+    pub fn mint_device_flow_with_ttl(
+        &self,
+        client_id: String,
+        ttl_seconds: Option<u64>,
+    ) -> Result<(String, String)> {
         validate_device_client_id(&client_id)?;
         let mut map = self
             .device_flows
@@ -203,6 +217,7 @@ impl<S> AuthFlows<S> {
             PendingDeviceFlow {
                 user_code: user_code.clone(),
                 client_id,
+                ttl_seconds,
                 state: DeviceFlowState::Pending,
                 created_at: now,
                 last_poll_at: None,
@@ -233,6 +248,7 @@ impl<S> AuthFlows<S> {
             user_code: flow.user_code.clone(),
             client_id: flow.client_id.clone(),
             expires_in,
+            ttl_seconds: flow.ttl_seconds,
         })
     }
 
@@ -241,6 +257,16 @@ impl<S> AuthFlows<S> {
         user_code: &str,
         sub: String,
         scope: S,
+    ) -> Result<DeviceFlowInfo> {
+        self.approve_device_flow_with_ttl(user_code, sub, scope, None)
+    }
+
+    pub fn approve_device_flow_with_ttl(
+        &self,
+        user_code: &str,
+        sub: String,
+        scope: S,
+        ttl_override: Option<u64>,
     ) -> Result<DeviceFlowInfo> {
         let normalized = normalize_user_code(user_code)?;
         let mut map = self
@@ -257,11 +283,15 @@ impl<S> AuthFlows<S> {
                     && bool::from(v.user_code.as_bytes().ct_eq(normalized.as_bytes()))
             })
             .ok_or_else(|| anyhow!("invalid or expired device code"))?;
+        if let Some(ttl) = ttl_override {
+            flow.ttl_seconds = Some(ttl);
+        }
         let elapsed = now.duration_since(flow.created_at);
         let info = DeviceFlowInfo {
             user_code: flow.user_code.clone(),
             client_id: flow.client_id.clone(),
             expires_in: DEVICE_FLOW_TTL.saturating_sub(elapsed).as_secs(),
+            ttl_seconds: flow.ttl_seconds,
         };
         flow.state = DeviceFlowState::Approved { sub, scope };
         Ok(info)
@@ -288,6 +318,7 @@ impl<S> AuthFlows<S> {
             user_code: flow.user_code.clone(),
             client_id: flow.client_id.clone(),
             expires_in: DEVICE_FLOW_TTL.saturating_sub(elapsed).as_secs(),
+            ttl_seconds: flow.ttl_seconds,
         };
         flow.state = DeviceFlowState::Denied;
         Ok(info)
@@ -319,7 +350,11 @@ impl<S> AuthFlows<S> {
         }
         let finished = map.remove(device_code).expect("flow just checked");
         match finished.state {
-            DeviceFlowState::Approved { sub, scope } => DevicePollResult::Approved { sub, scope },
+            DeviceFlowState::Approved { sub, scope } => DevicePollResult::Approved {
+                sub,
+                scope,
+                ttl_seconds: finished.ttl_seconds,
+            },
             DeviceFlowState::Denied => DevicePollResult::Denied,
             DeviceFlowState::Pending => DevicePollResult::Pending,
         }
@@ -347,10 +382,7 @@ pub fn normalize_user_code(raw: &str) -> Result<String> {
         .map(|c| c.to_ascii_uppercase())
         .collect();
     ensure!(
-        cleaned.len() == 8
-            && cleaned
-                .bytes()
-                .all(|b| USER_CODE_ALPHABET.contains(&b)),
+        cleaned.len() == 8 && cleaned.bytes().all(|b| USER_CODE_ALPHABET.contains(&b)),
         "invalid device code format"
     );
     Ok(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
@@ -509,7 +541,10 @@ mod tests {
         let flows = AuthFlows::new();
         let (dev, user) = flows.mint_device_flow("cast".into()).unwrap();
         assert_eq!(user.len(), 9);
-        assert_eq!(normalize_user_code(&user.to_lowercase().replace('-', " ")).unwrap(), user);
+        assert_eq!(
+            normalize_user_code(&user.to_lowercase().replace('-', " ")).unwrap(),
+            user
+        );
 
         let info = flows.peek_device_flow(&user).unwrap();
         assert_eq!(info.client_id, "cast");
@@ -532,12 +567,21 @@ mod tests {
             .approve_device_flow(&user, "trim".into(), "admin-scope")
             .unwrap();
         assert!(flows.peek_device_flow(&user).is_err());
-        assert!(flows.approve_device_flow(&user, "evil".into(), "x").is_err());
+        assert!(
+            flows
+                .approve_device_flow(&user, "evil".into(), "x")
+                .is_err()
+        );
 
         match flows.poll_device_flow(&dev, "cast") {
-            DevicePollResult::Approved { sub, scope } => {
+            DevicePollResult::Approved {
+                sub,
+                scope,
+                ttl_seconds,
+            } => {
                 assert_eq!(sub, "trim");
                 assert_eq!(scope, "admin-scope");
+                assert_eq!(ttl_seconds, None);
             }
             other => panic!("expected Approved, got {other:?}"),
         }
@@ -545,6 +589,28 @@ mod tests {
             flows.poll_device_flow(&dev, "cast"),
             DevicePollResult::Expired
         ));
+
+        let (dev_ttl, user_ttl) = flows
+            .mint_device_flow_with_ttl("gate".into(), Some(7 * 86_400))
+            .unwrap();
+        assert_eq!(
+            flows.peek_device_flow(&user_ttl).unwrap().ttl_seconds,
+            Some(7 * 86_400)
+        );
+        flows
+            .approve_device_flow_with_ttl(
+                &user_ttl,
+                "trim".into(),
+                "admin-scope",
+                Some(30 * 86_400),
+            )
+            .unwrap();
+        match flows.poll_device_flow(&dev_ttl, "gate") {
+            DevicePollResult::Approved { ttl_seconds, .. } => {
+                assert_eq!(ttl_seconds, Some(30 * 86_400));
+            }
+            other => panic!("expected Approved with ttl, got {other:?}"),
+        }
 
         let (dev2, user2) = flows.mint_device_flow("gate".into()).unwrap();
         flows.deny_device_flow(&user2).unwrap();

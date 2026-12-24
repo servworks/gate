@@ -13,8 +13,8 @@ use url::Url;
 use crate::{
     client::{
         ApiClient, ClientApp, ClientConfig, HttpApiError, ServerProfile, ServiceDirectory,
-        decode_jwt_jti, resolve_direct_token, run_gate_device_login, run_ssh_login, run_web_login,
-        validate_server_url,
+        decode_jwt_jti, resolve_direct_token, run_gate_device_login_with_ttl, run_ssh_login,
+        run_web_login, validate_server_url,
     },
     credentials::{CredentialStore, migrate_legacy_config_secrets},
     token::unix_now,
@@ -302,9 +302,50 @@ pub struct AuthLoginArgs {
     /// Allow plain http:// for non-loopback hosts
     #[arg(long)]
     pub insecure_http: bool,
+    /// Requested token lifetime for `--device` login (e.g. `1h`, `7d`, `30d`)
+    #[arg(long)]
+    pub ttl: Option<String>,
     /// Make this profile the default server
     #[arg(long)]
     pub set_default: bool,
+}
+
+impl AuthLoginArgs {
+    /// Parses `--ttl` (`30d`, `12h`, `45m`, `3600s`, or bare seconds) into seconds.
+    pub fn ttl_seconds(&self) -> Result<Option<u64>> {
+        match self.ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Ok(Some(parse_ttl_secs(raw)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+pub fn parse_ttl_secs(raw: &str) -> Result<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        bail!("ttl cannot be empty");
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix('w') {
+        (v, 7 * 86_400u64)
+    } else if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400u64)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600u64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let n: u64 = num_str
+        .parse()
+        .with_context(|| format!("invalid --ttl duration {raw:?} (expected e.g. 1h, 7d, 30d)"))?;
+    if n == 0 {
+        bail!("--ttl must be greater than zero");
+    }
+    n.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("--ttl duration {raw:?} overflows"))
 }
 
 #[derive(Debug, Clone, Args)]
@@ -389,6 +430,7 @@ pub async fn run_standard_login(
     validate_server_url(&url, args.insecure_http)?;
     let base = url.as_str().trim_end_matches('/');
 
+    let requested_ttl = args.ttl_seconds()?;
     let single_service_device = args.device && !save_as_sso_issuer;
     let token = if args.web {
         Some(run_web_login(&url).await?)
@@ -396,7 +438,7 @@ pub async fn run_standard_login(
         Some(run_ssh_login(&url, ssh_namespace, args.identity.as_deref()).await?)
     } else if args.device {
         if save_as_sso_issuer {
-            Some(run_gate_device_login(&url, app.name).await?)
+            Some(run_gate_device_login_with_ttl(&url, app.name, requested_ttl).await?)
         } else {
             let issuer_raw = args
                 .issuer
@@ -415,7 +457,7 @@ pub async fn run_standard_login(
             let issuer_url = Url::parse(&issuer_raw)
                 .with_context(|| format!("invalid Gate issuer URL {issuer_raw:?}"))?;
             validate_server_url(&issuer_url, args.insecure_http)?;
-            Some(run_gate_device_login(&issuer_url, app.name).await?)
+            Some(run_gate_device_login_with_ttl(&issuer_url, app.name, requested_ttl).await?)
         }
     } else if args.token_stdin {
         if args.token.is_some() {
@@ -731,11 +773,18 @@ pub async fn run_standard_status(
     let token = prof.resolved_token_async(app, &name, audience).await?;
     let mut subject = None;
     let mut expires_in: Option<i64> = None;
+    let mut sso_expired = false;
     let mut reachable = false;
     if let Some(ref tok) = token {
         let (exp, sub) = crate::client::decode_jwt_exp_sub(tok);
         subject = sub;
         expires_in = exp.map(|e| (e as i64) - (unix_now() as i64));
+    } else if let Some(ref iss) = prof.issuer
+        && let Ok(Some(rec)) = store.peek_issuer_session(iss)
+    {
+        subject = rec.subject;
+        expires_in = rec.expires_at.map(|e| (e as i64) - (unix_now() as i64));
+        sso_expired = expires_in.is_some_and(|s| s <= 0);
     }
     if let Ok(client) = ApiClient::from_token(prof.url.clone(), token.clone()) {
         reachable = client.get_json("/api/v1/auth/whoami").await.is_ok()
@@ -749,11 +798,17 @@ pub async fn run_standard_status(
         "credential_store": store.helper_name(),
         "config": cfg_path.display().to_string(),
         "authenticated": token.is_some(),
+        "sso_expired": sso_expired,
         "subject": subject,
         "expires_in_secs": expires_in,
         "reachable": reachable,
     });
     emit_output(global, &out, |fmt| {
+        let expires_display = match expires_in {
+            Some(s) if s <= 0 => format!("expired ({s}s; run `gate auth login --device`)"),
+            Some(s) => format!("{s}s"),
+            None => "-".into(),
+        };
         print_kv(
             &[
                 ("App", app.name.to_owned()),
@@ -762,12 +817,7 @@ pub async fn run_standard_status(
                 ("Issuer", prof.issuer.unwrap_or_else(|| "-".into())),
                 ("Store", store.helper_name().to_owned()),
                 ("Subject", subject.unwrap_or_else(|| "anonymous".into())),
-                (
-                    "Expires",
-                    expires_in
-                        .map(|s| format!("{s}s"))
-                        .unwrap_or_else(|| "-".into()),
-                ),
+                ("Expires", expires_display),
                 ("Reachable", reachable.to_string()),
             ],
             fmt,
@@ -892,6 +942,7 @@ mod tests {
             identity: None,
             issuer: None,
             insecure_http: false,
+            ttl: None,
             set_default: false,
         };
         let err = run_standard_login(app, &global, &args, "servworks-login:gate", true)
@@ -912,5 +963,16 @@ mod tests {
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[1].chars().count(), lines[2].chars().count());
+    }
+
+    #[test]
+    fn parse_ttl_secs_supports_units_and_rejects_zero() {
+        assert_eq!(parse_ttl_secs("30d").unwrap(), 30 * 86_400);
+        assert_eq!(parse_ttl_secs("2w").unwrap(), 14 * 86_400);
+        assert_eq!(parse_ttl_secs("12h").unwrap(), 12 * 3_600);
+        assert_eq!(parse_ttl_secs("45m").unwrap(), 45 * 60);
+        assert_eq!(parse_ttl_secs("3600").unwrap(), 3600);
+        assert!(parse_ttl_secs("0").is_err());
+        assert!(parse_ttl_secs("bad").is_err());
     }
 }
